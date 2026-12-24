@@ -88,9 +88,48 @@ export function Chart(document, { data }) {
 }
 ```
 
-Render it with `renderToHTML` on the server and `hydrate` it in the browser, as above. D3's click handlers then receive their data on the server's `<rect>` elements, and keyed updates move those elements instead of replacing them. A separate [Framework integrations](https://github.com/kketch/hydrom/actions/workflows/frameworks.yml) workflow tests this with D3 in Node and in Chromium on every push.
+Render it with `renderToHTML` on the server and `hydrate` it in the browser, as above. D3's click handlers then receive their data on the server's `<rect>` elements, and keyed updates move those elements instead of replacing them. A separate [Framework integrations](https://github.com/kketch/hydrom/actions/workflows/frameworks.yml) workflow tests this with D3, and with Web Components, in Node and in Chromium on every push.
 
 See [Server rendering and hydration for libraries that don't have it](https://github.com/kketch/hydrom/blob/main/docs/frameworks.md) for how it works, a checklist for other libraries, and how to add a tested integration.
+
+## Shadow DOM and Web Components
+
+Components can use shadow DOM. On the server, hydrom writes each shadow root as [Declarative Shadow DOM](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/template#shadowrootmode), a `<template shadowrootmode="open">` inside its host. The browser turns it back into a real shadow root while parsing, so the content and its scoped styles show before any JavaScript runs. Hydration then compares and takes over the shadow roots along with the light DOM.
+
+```js
+function Card(document, { title }) {
+  const host = document.createElement('div');
+  const shadow = host.attachShadow({ mode: 'open' });
+  const style = document.createElement('style');
+  style.textContent = 'h2 { color: rebeccapurple }';
+  const heading = document.createElement('h2');
+  heading.textContent = title;
+  shadow.append(style, heading, document.createElement('slot'));
+  return host;
+}
+// renderToHTML(Card, { props: { title: 'Hi' } })
+// <div><template shadowrootmode="open"><style>…</style><h2>Hi</h2><slot></slot></template></div>
+```
+
+This also gives plain Web Components server rendering and hydration. A custom element can hydrate itself with the root-render API when the browser upgrades it:
+
+```js
+class TaskCard extends HTMLElement {
+  connectedCallback() {
+    if (this.hydrom) return;
+    const props = { title: this.getAttribute('title') };
+    this.hydrom = this.shadowRoot
+      ? hydrateRoot(this, renderTaskCard, props, { template: this }) // server-rendered
+      : mountRoot(this, renderTaskCard, props);                      // created in the browser
+  }
+}
+```
+
+On the server, render each element with `renderRootToString(renderTaskCard, { document, root: host, props })`. The complete, tested element is in [`test/frameworks/web-components/task-card.js`](https://github.com/kketch/hydrom/blob/main/test/frameworks/web-components/task-card.js), and the [guide](https://github.com/kketch/hydrom/blob/main/docs/frameworks.md#web-components) explains it.
+
+- **Open roots only for hydration.** Closed roots are rendered on the server, but hydrating one throws a `HydrationMismatch` that says so, because a closed root from the HTML can't be reached.
+- **The HTML must go through the HTML parser**: a page load, `setHTMLUnsafe()` or `Document.parseHTMLUnsafe()`. `innerHTML` ignores `<template shadowrootmode>`, and hydration then reports the missing shadow root.
+- **Attach shadow roots during render**, through the component's nodes, not in a custom element's constructor.
 
 ## API
 
@@ -143,15 +182,17 @@ The server and the browser must produce the same structure.
 
 - **Node** (`test/ssr-hydration.test.js`): `renderToHTML` produces HTML on a server LinkeDOM document. The HTML is parsed into a separate document and hydrated with the same component. The tests check that every node is the server's own node, that the HTML is unchanged, that events and signal updates work, that `dispose` works, that a mismatch changes nothing, and the fallback mount.
 - **Chromium** (`test/browser/browser.test.js`, via Playwright): Node serves the server-rendered page. Chromium loads it and hydrates it with the same module. The test tags each server node, checks the tags survive hydration, and then clicks and types for real.
+- **Shadow DOM** (`test/shadow-dom.test.js`): Declarative Shadow DOM output, nested shadow roots, hydration inside shadow roots, mismatches, closed roots.
 - **D3** (`test/frameworks/d3`, in the Framework integrations workflow): an unmodified D3 bar chart is rendered on the server and hydrated in Node and in Chromium. The tests check that the SVG nodes are kept, that click handlers get their data, that `d3.pointer` hover works, and that a keyed sort moves the server's elements.
+- **Web Components** (`test/frameworks/web-components`, same workflow): `<task-card>` custom elements with shadow DOM are rendered on the server. Defining the element hydrates each card in Node and in Chromium. The tests check that the cards are styled before any script, that the shadow nodes are kept, real clicks inside the shadow root, events that leave it, cards added later, and stale HTML.
 
 ```sh
 npm test               # Node
 npm run test:types     # TypeScript declarations
 npx playwright install chromium
 npm run test:browser   # real browser (set CHROME_PATH to use an installed Chrome)
-npm run test:frameworks           # D3, in Node
-npm run test:frameworks:browser   # D3, in Chromium
+npm run test:frameworks           # D3 and Web Components, in Node
+npm run test:frameworks:browser   # D3 and Web Components, in Chromium
 npm run example        # counter example on http://localhost:3000
 ```
 

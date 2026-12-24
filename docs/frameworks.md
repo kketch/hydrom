@@ -4,7 +4,10 @@ Most DOM libraries have no server rendering, and none of them can hydrate. You c
 
 hydrom gives these libraries both halves: server rendering, and a handover to the browser that keeps the server's nodes. The library's code doesn't change. You wrap it in a hydrom component, and hydrom runs it the same way on both sides.
 
-[D3](https://d3js.org) is the tested example. It is one of the most used DOM libraries, and it has no server rendering or hydration of its own. The [Framework integrations workflow](../.github/workflows/frameworks.yml) checks it on every push.
+Two integrations are tested by the [Framework integrations workflow](../.github/workflows/frameworks.yml) on every push:
+
+- [D3](https://d3js.org), one of the most used DOM libraries. It can draw on a server through a fake DOM, but it can't hydrate what it drew.
+- [Web Components](#web-components): custom elements with shadow DOM. The platform itself has no server rendering for them, beyond the HTML format for shadow roots.
 
 ## The pattern
 
@@ -62,6 +65,65 @@ The library only ever touches nodes through hydrom's proxies: the root you hand 
 
 If the client renders something different, for example because the data changed, `hydrate` throws `HydrationMismatch` before changing anything. `hydrateOrMount` then re-renders from scratch instead.
 
+## Web Components
+
+Custom elements with shadow DOM are the platform's own component model, and they come with no server rendering. Browsers can parse a shadow root from HTML (Declarative Shadow DOM), but nothing writes that HTML for you or connects an element's code to it afterwards. hydrom does both.
+
+**The render function** builds the element's shadow root. It uses the root-render API, so `root` is the element itself:
+
+```js
+export function renderTaskCard({ document, root, onMount }, { title, done }) {
+  const shadow = root.attachShadow({ mode: 'open' });
+  const style = document.createElement('style');
+  style.textContent = ':host([done]) .title { text-decoration: line-through }';
+  const box = document.createElement('input');
+  box.type = 'checkbox';
+  box.checked = done;
+  const label = document.createElement('span');
+  label.className = 'title';
+  label.textContent = title;
+  shadow.append(style, box, label, document.createElement('slot'));
+  box.addEventListener('change', () => root.toggleAttribute('done', box.checked));
+}
+```
+
+**On the server**, render each element into a host you create:
+
+```js
+const host = document.createElement('task-card');
+host.setAttribute('title', 'Publish');
+const html = renderRootToString(renderTaskCard, { document, root: host, props: { title: 'Publish', done: false } });
+// <task-card title="Publish"><template shadowrootmode="open">…</template></task-card>
+```
+
+**In the browser**, the parser turns each `<template shadowrootmode>` into the element's shadow root, so the cards show with their styles before any script. When the element is defined, each card hydrates itself:
+
+```js
+class TaskCard extends HTMLElement {
+  connectedCallback() {
+    if (this.hydrom) return;                       // render once; moving an element keeps it
+    const props = { title: this.getAttribute('title') ?? '', done: this.hasAttribute('done') };
+    if (!this.shadowRoot) return void (this.hydrom = mountRoot(this, renderTaskCard, props));
+    try {
+      this.hydrom = hydrateRoot(this, renderTaskCard, props, { template: this });
+    } catch (error) {
+      if (error.name !== 'HydrationMismatch') throw error;
+      this.hydrom = mountRoot(this, renderTaskCard, props); // stale HTML: render fresh
+    }
+  }
+}
+customElements.define('task-card', TaskCard);
+```
+
+- **Read props from attributes**, so the server and the browser start from the same state.
+- **`{ template: this }`** replays the render on a copy of the element that keeps its light DOM (slotted content), so the comparison includes it.
+- **Elements created in the browser** have no shadow root yet, so they mount instead.
+- **On a mismatch**, `mountRoot` can still attach a shadow root: on a host whose shadow root came from the HTML, `attachShadow()` returns that root, emptied.
+- **Don't attach the shadow root in the constructor.** hydrom attaches it during render, on the copy it compares against.
+- **Use open shadow roots.** Closed ones are rendered, but can't be hydrated.
+
+The tested element is [`test/frameworks/web-components/task-card.js`](../test/frameworks/web-components/task-card.js). Its tests check that the cards are styled before any script runs, that hydration keeps every shadow node, that a real click inside a shadow root works, that a composed event reaches the page, that cards added later mount, and that a stale card renders fresh.
+
 ## Will it work with another library?
 
 Check these points. A library that meets them works the way D3 does.
@@ -71,15 +133,16 @@ Check these points. A library that meets them works the way D3 does.
 3. **Its first render is synchronous.** Animations and anything scheduled with `requestAnimationFrame`, timers or promises belong in `onMount`, which runs only in the browser after hydration. In D3, start transitions there or from event handlers.
 4. **Its output is deterministic.** It must not measure layout (`getBBox`, `getComputedStyle`, `offsetWidth`) or read the clock or `Math.random()` during render. Pass sizes and seeds in as props, and do measuring in `onMount`.
 5. **It renders DOM, not pixels.** Canvas and WebGL output can't be sent as HTML, so draw those in `onMount`.
+6. **Its shadow roots are open**, if it uses shadow DOM, and attached through the nodes it was given.
 
 State that the library keeps on nodes is fine, and so are internal maps keyed by nodes: the proxies it holds stay the same objects.
 
 ## Adding a tested integration
 
-Copy [`test/frameworks/d3`](../test/frameworks/d3) as a starting point:
+Copy [`test/frameworks/d3`](../test/frameworks/d3) or [`test/frameworks/web-components`](../test/frameworks/web-components) as a starting point:
 
 - a component that uses the library unmodified;
 - a Node test (`d3.test.js`): render with `renderToHTML`, parse the HTML into a separate LinkeDOM document, hydrate it, and check that the nodes are the server's and the library's interactions work;
 - a browser test (`d3.browser.test.js`): Node serves the rendered page, and Chromium hydrates it by importing the same module. `importMapFor(name)` in [`test/helpers/browser.js`](../test/helpers/browser.js) maps the library and its dependencies for the browser.
 
-Then add a job for it to [`frameworks.yml`](../.github/workflows/frameworks.yml).
+Name the tests `<name>.test.js` and `<name>.browser.test.js`, then add `{ id: <name>, name: … }` to both matrices in [`frameworks.yml`](../.github/workflows/frameworks.yml).

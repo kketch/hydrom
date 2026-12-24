@@ -40,9 +40,51 @@ const description = node => !node ? '(missing)' : node.nodeType === 1
   ? `<${node.localName}${node.getAttribute('id') ? '#' + node.getAttribute('id') : ''}>`
   : node.nodeName;
 
+// ── Shadow DOM ────────────────────────────────────────────────────────────────
+// Shadow roots are written as Declarative Shadow DOM, <template shadowrootmode>,
+// which browsers turn back into shadow roots while parsing. Subtrees without a
+// shadow host keep the DOM implementation's own outerHTML; only the elements on
+// the way down to a host are written here, so other output does not change.
+const SHADOW_FLAGS = [['delegatesFocus', 'shadowrootdelegatesfocus'], ['clonable', 'shadowrootclonable'], ['serializable', 'shadowrootserializable']];
+const escapeText = value => String(value).replace(/&/g, '&amp;').replace(/\u00a0/g, '&nbsp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const escapeAttribute = value => String(value).replace(/&/g, '&amp;').replace(/\u00a0/g, '&nbsp;').replace(/"/g, '&quot;');
+
+function serialize(root, shadows) {
+  if (!shadows.size) return root.outerHTML;
+  const hostOf = new Map();
+  for (const [host, { root: shadowRoot }] of shadows) hostOf.set(shadowRoot, host);
+  // Every node between a shadow host and the root, across shadow boundaries.
+  const onPath = new Set();
+  for (const host of shadows.keys()) {
+    for (let node = host; node && !onPath.has(node); node = node.parentNode ?? hostOf.get(node) ?? null) onPath.add(node);
+  }
+  if (!onPath.has(root)) return root.outerHTML;
+  const write = node => {
+    if (!onPath.has(node)) {
+      if (node.nodeType === 1) return node.outerHTML;
+      if (node.nodeType === 3) return escapeText(node.nodeValue);
+      if (node.nodeType === 8) return `<!--${node.nodeValue}-->`;
+      return '';
+    }
+    if (node.nodeType === 11) return Array.from(node.childNodes, write).join('');
+    const empty = node.cloneNode(false).outerHTML;
+    const end = `</${node.localName}>`;
+    const start = empty.endsWith(end) ? empty.slice(0, -end.length) : empty.replace(/\s*\/>$/, '>');
+    let html = start;
+    const shadow = shadows.get(node);
+    if (shadow) {
+      html += `<template shadowrootmode="${escapeAttribute(shadow.init.mode)}"`;
+      for (const [option, attribute] of SHADOW_FLAGS) if (shadow.init[option]) html += ` ${attribute}=""`;
+      html += `>${Array.from(shadow.root.childNodes, write).join('')}</template>`;
+    }
+    return html + Array.from(node.childNodes, write).join('') + end;
+  };
+  return write(root);
+}
+
 // Read and validate the whole tree before touching anything. No DOM changes on mismatch.
 // details[open] is deliberately not compared: users can toggle it before hydration.
-function matchTree(expected, actual) {
+function matchTree(expected, actual, shadows = new Map()) {
   const pairs = [];
   const stack = [[expected, actual, '$']];
   const attrs = node => Array.from(node.attributes)
@@ -59,6 +101,20 @@ function matchTree(expected, actual) {
     if (a.nodeType === 1) {
       const left = JSON.stringify(attrs(a)), right = JSON.stringify(attrs(b));
       if (left !== right) throw new HydrationMismatch(path, description(a) + ' ' + left, description(b) + ' ' + right);
+      // The browser builds shadow roots from <template shadowrootmode> while parsing.
+      const own = shadows.get(a), existing = b.shadowRoot ?? null;
+      if (own || existing) {
+        const at = path + '/shadow';
+        if (!own) throw new HydrationMismatch(at, 'no shadow root', `${existing.mode} shadow root`);
+        if (own.init.mode === 'closed') {
+          throw new HydrationMismatch(at, 'a closed shadow root', 'nothing to attach to: closed shadow roots cannot be hydrated, use mode "open"');
+        }
+        if (!existing) throw new HydrationMismatch(at, 'open shadow root', 'no shadow root (was the HTML inserted with innerHTML, which ignores <template shadowrootmode>?)');
+        if (!!own.init.delegatesFocus !== !!existing.delegatesFocus) {
+          throw new HydrationMismatch(at, `delegatesFocus ${!!own.init.delegatesFocus}`, `delegatesFocus ${!!existing.delegatesFocus}`);
+        }
+        stack.push([own.root, existing, at]);
+      }
     } else if ((a.nodeType === 3 || a.nodeType === 8) && a.nodeValue !== b.nodeValue) {
       throw new HydrationMismatch(path, JSON.stringify(a.nodeValue), JSON.stringify(b.nodeValue));
     }
@@ -84,6 +140,9 @@ function createSession({ mode, document: nativeDocument, root: initialRoot }) {
   const listeners = new Set();
   const propertyListeners = new Set();
   const mountCallbacks = [];
+  // Every shadow root created through a component node: host → { root, init }.
+  // Needed because closed roots are not reachable through host.shadowRoot.
+  const shadows = new Map();
   const cleanups = [];
   let document;
 
@@ -242,6 +301,14 @@ function createSession({ mode, document: nativeDocument, root: initialRoot }) {
         if (key === 'ownerDocument') return document;
         if (key === 'addEventListener') return (...args) => listener(slot, ...args);
         if (key === 'removeEventListener') return (...args) => removeListener(slot, ...args);
+        if (key === 'attachShadow' && typeof actual.attachShadow === 'function') {
+          return init => {
+            const host = slot.node;
+            const shadowRoot = host.attachShadow(init);
+            shadows.set(host, { root: shadowRoot, init: { mode: init?.mode, delegatesFocus: !!init?.delegatesFocus, clonable: !!init?.clonable, serializable: !!init?.serializable } });
+            return wrap(shadowRoot);
+          };
+        }
         if (typeof key === 'string' && key.startsWith('on')) {
           for (const r of propertyListeners) if (r.slot === slot && r.type === key) return r.callback;
         }
@@ -332,7 +399,7 @@ function createSession({ mode, document: nativeDocument, root: initialRoot }) {
 
   function commit(realRoot, expectedRoot = initialRoot) {
     if (mode === 'hydrate') {
-      const pairs = matchTree(expectedRoot, realRoot);
+      const pairs = matchTree(expectedRoot, realRoot, shadows);
       // Every reference from the render, including ones captured inside handler
       // closures, now targets the existing DOM.
       const realSlots = new WeakMap();
@@ -369,7 +436,7 @@ function createSession({ mode, document: nativeDocument, root: initialRoot }) {
     if (errors.length) throw new AggregateError(errors, 'hydrom: disposal failed');
   }
 
-  return { context, commit, dispose, unwrap, addCleanup: fn => cleanups.push(fn) };
+  return { context, commit, dispose, unwrap, addCleanup: fn => cleanups.push(fn), serialize: node => serialize(node, shadows) };
 }
 
 // Run `construct` inside an optional reactive scope (e.g. alien-signals effectScope)
@@ -420,7 +487,7 @@ function executeRender(render, session, props, scope) {
 export function renderToString(Component, { document, props, scope } = {}) {
   if (!document) throw new TypeError('renderToString needs a DOM document, e.g. from LinkeDOM (see hydrom/server)');
   const session = createSession({ mode: 'ssr', document, root: document.createElement('div') });
-  try { return executeComponent(Component, session, props, scope).outerHTML; }
+  try { return session.serialize(executeComponent(Component, session, props, scope)); }
   finally { session.dispose(); }
 }
 
@@ -477,14 +544,14 @@ export function hydrateOrMount(root, Component, props, { scope, onMismatch } = {
 // ── Root-render API ───────────────────────────────────────────────────────────
 // render({ document, root, onMount, native }, props) fills a root you provide.
 
-/** Render into `root` (default: a new <div>) with an injected document; returns root.outerHTML. */
+/** Render into `root` (default: a new <div>) with an injected document; returns its HTML. */
 export function renderRootToString(render, { document, root, props, scope } = {}) {
   if (!document) throw new TypeError('renderRootToString needs a DOM document');
   root ??= document.createElement('div');
   checkRoot(root);
   if (root.ownerDocument !== document) throw new TypeError('The root belongs to another document');
   const session = createSession({ mode: 'ssr', document, root });
-  try { executeRender(render, session, props, scope); return root.outerHTML; }
+  try { executeRender(render, session, props, scope); return session.serialize(root); }
   finally { session.dispose(); }
 }
 

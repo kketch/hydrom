@@ -54,8 +54,8 @@
   "scripts": {
     "test": "node --test --test-reporter=spec test/*.test.js",
     "test:browser": "node --test --test-reporter=spec test/browser/*.test.js",
-    "test:frameworks": "node --test --test-reporter=spec test/frameworks/d3/d3.test.js",
-    "test:frameworks:browser": "node --test --test-reporter=spec test/frameworks/d3/d3.browser.test.js",
+    "test:frameworks": "node --test --test-reporter=spec test/frameworks/d3/d3.test.js test/frameworks/web-components/web-components.test.js",
+    "test:frameworks:browser": "node --test --test-reporter=spec test/frameworks/d3/d3.browser.test.js test/frameworks/web-components/web-components.browser.test.js",
     "test:types": "tsc -p tsconfig.json",
     "test:all": "npm test && npm run test:types && npm run test:browser && npm run test:frameworks && npm run test:frameworks:browser",
     "example": "node examples/counter/server.js"

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Shadow DOM: server rendering writes shadow roots as Declarative Shadow DOM (`<template shadowrootmode>`), and hydration compares and takes over open shadow roots along with the light DOM. Closed roots render on the server, and hydrating one reports a clear mismatch.
+- Web Components integration tests (custom elements with shadow DOM) in Node and Chromium.
+
 ## 0.1.0 — 2026-12-24
 
 First release, extracted from the rendering engine of Fingers.
