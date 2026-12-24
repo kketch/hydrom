@@ -9,13 +9,19 @@
 //   mount           in the browser, creating new nodes;
 //   hydrate         in the browser, over HTML that the server already sent.
 //
-// Hydration replays the component into a detached draft, checks that the draft
-// matches the existing DOM exactly, then rebinds every node reference the
-// component holds (including ones captured in event-handler closures) to the
-// existing nodes. Real DOM nodes are never replaced, and nothing changes in the
-// page if the structure does not match.
+// Hydration is incremental by default (see claim.js): the component runs once
+// against the server's own nodes, with the DOM's methods patched for that
+// synchronous run, so it ends up holding the real nodes with no proxy.
 //
-// There is no global patching: components receive a scoped `document` facade.
+// When the component's behaviour depends on reading back its own unfinished DOM
+// (or the server HTML differs), hydration falls back to the exact strategy: the
+// component replays into a detached draft through node proxies, the draft is
+// compared with the existing DOM, and every reference the component holds
+// (including ones captured in event-handler closures) is rebound to the existing
+// nodes. Either way, real DOM nodes are never replaced, and nothing changes in
+// the page if the structure does not match.
+
+import { claimTree, ClaimFailed } from './claim.js';
 
 export const VERSION = '0.1.0';
 
@@ -186,18 +192,91 @@ function matchTree(expected, actual, shadows = new Map()) {
     } else if ((type === 3 || type === 8) && a.nodeValue !== b.nodeValue) {
       fail(entry, JSON.stringify(a.nodeValue), JSON.stringify(b.nodeValue));
     }
-    // Children, walked through sibling links (no childNodes arrays). Pushed in
-    // order; the stack visits them last-first, which does not matter here.
-    let x = a.firstChild, y = b.firstChild, index = 0;
-    while (x && y) { stack.push(x, y, entry, index++); x = x.nextSibling; y = y.nextSibling; }
-    if (x || y) {
-      let left = index, right = index;
-      for (; x; x = x.nextSibling) left++;
-      for (; y; y = y.nextSibling) right++;
-      fail(entry, `${left} children`, `${right} children`);
-    }
+    // Children, walked through sibling links (no childNodes arrays), pushed
+    // last-first so that the first difference in page order is reported.
+    let x = a.lastChild, y = b.lastChild, left = 0, right = 0;
+    for (let n = a.firstChild; n; n = n.nextSibling) left++;
+    for (let n = b.firstChild; n; n = n.nextSibling) right++;
+    if (left !== right) fail(entry, `${left} children`, `${right} children`);
+    for (let index = left - 1; x; index--) { stack.push(x, y, entry, index); x = x.previousSibling; y = y.previousSibling; }
   }
   return pairs;
+}
+
+const documentStandIn = nativeDocument => Object.freeze({
+  nodeType: 1,
+  namespaceURI: nativeDocument.documentElement?.namespaceURI ?? 'http://www.w3.org/1999/xhtml',
+  localName: nativeDocument.documentElement?.localName ?? 'html',
+  nodeName: nativeDocument.documentElement?.nodeName ?? 'HTML'
+});
+
+// A session without proxies, for incremental hydration: the component works on
+// the real nodes. Listeners come from the pass and are attached on success.
+function createDirectSession({ document: nativeDocument, root: initialRoot }) {
+  let phase = 'render';
+  let currentRoot = initialRoot;
+  const mountCallbacks = [];
+  const cleanups = [];
+  let listeners = [];
+
+  const document = Object.freeze({
+    documentElement: documentStandIn(nativeDocument),
+    createElement: (name, options) => nativeDocument.createElement(name, options),
+    createElementNS: (namespace, name, options) => nativeDocument.createElementNS(namespace, name, options),
+    createTextNode: data => nativeDocument.createTextNode(data),
+    createComment: data => nativeDocument.createComment(data),
+    createDocumentFragment: () => nativeDocument.createDocumentFragment(),
+    importNode: (node, deep) => nativeDocument.importNode(node, deep),
+    querySelector: selector => currentRoot ? currentRoot.querySelector(selector) : null,
+    querySelectorAll: selector => currentRoot ? Array.from(currentRoot.querySelectorAll(selector)) : [],
+    getElementById(id) {
+      if (!currentRoot) return null;
+      id = String(id);
+      if (currentRoot.id === id) return currentRoot;
+      return Array.from(currentRoot.querySelectorAll('[id]')).find(el => el.id === id) ?? null;
+    }
+  });
+
+  const runMountCallback = callback => {
+    const cleanup = callback({ document: nativeDocument, root: currentRoot, window: nativeDocument.defaultView });
+    if (typeof cleanup === 'function') cleanups.push(cleanup);
+  };
+  function onMount(callback) {
+    if (typeof callback !== 'function') throw new TypeError('onMount expects a function');
+    if (phase === 'render') mountCallbacks.push(callback);
+    else if (phase === 'live') runMountCallback(callback);
+  }
+  function native(node) {
+    if (phase !== 'live') throw new Error('native() is available only after mounting');
+    return node;
+  }
+  const context = Object.freeze({ document, root: initialRoot, onMount, native });
+
+  function commit(realRoot, recorded) {
+    currentRoot = realRoot;
+    phase = 'live';
+    listeners = recorded;
+    for (const { target, type, listener, options } of listeners) target.addEventListener(type, listener, options);
+    for (const callback of mountCallbacks.splice(0)) runMountCallback(callback);
+  }
+
+  function dispose() {
+    if (phase === 'disposed') return;
+    const wasLive = phase === 'live';
+    phase = 'disposed';
+    const errors = [];
+    if (wasLive) for (const { target, type, listener, options } of listeners) {
+      try { target.removeEventListener(type, listener, options); } catch (error) { errors.push(error); }
+    }
+    listeners = [];
+    for (const cleanup of cleanups.splice(0).reverse()) {
+      try { cleanup(); } catch (error) { errors.push(error); }
+    }
+    mountCallbacks.length = 0;
+    if (errors.length) throw new AggregateError(errors, 'hydrom: disposal failed');
+  }
+
+  return { context, commit, dispose, unwrap: value => value, addCleanup: fn => cleanups.push(fn) };
 }
 
 function createSession({ mode, document: nativeDocument, root: initialRoot }) {
@@ -423,12 +502,7 @@ function createSession({ mode, document: nativeDocument, root: initialRoot }) {
   // Libraries such as D3 check the document's namespace before creating HTML
   // elements. This read-only stand-in reports it without exposing the real
   // <html> element, which stays reachable only through onMount.
-  const documentElement = Object.freeze({
-    nodeType: 1,
-    namespaceURI: nativeDocument.documentElement?.namespaceURI ?? 'http://www.w3.org/1999/xhtml',
-    localName: nativeDocument.documentElement?.localName ?? 'html',
-    nodeName: nativeDocument.documentElement?.nodeName ?? 'HTML'
-  });
+  const documentElement = documentStandIn(nativeDocument);
 
   document = Object.freeze({
     documentElement,
@@ -531,7 +605,7 @@ function cleanupOnError(session, error) {
   throw error;
 }
 
-function executeComponent(Component, session, props, scope) {
+function executeComponent(Component, session, props, scope, { attached = false } = {}) {
   if (typeof Component !== 'function') throw new TypeError('Expected a component function');
   const { document, onMount, native } = session.context;
   let result;
@@ -539,8 +613,28 @@ function executeComponent(Component, session, props, scope) {
   if (result && typeof result.then === 'function') throw new TypeError('Components must render synchronously; load data before rendering');
   const root = session.unwrap(result);
   checkRoot(root);
-  if (root.parentNode) throw new TypeError('A component must return an unattached root element');
+  // During incremental hydration the component is handed the server's nodes.
+  if (root.parentNode && !attached) throw new TypeError('A component must return an unattached root element');
   return root;
+}
+
+const STRATEGIES = ['auto', 'incremental', 'exact'];
+
+// Incremental hydration. Returns the live session, or null to fall back to the
+// exact strategy ('auto'). With strategy 'incremental', a failure is a mismatch.
+function hydrateIncrementally(root, strategy, { component, keepChildren, run }) {
+  const session = createDirectSession({ document: root.ownerDocument, root: component ? null : root });
+  let claimed;
+  try {
+    claimed = claimTree({ root, component, keepChildren, render: () => run(session) });
+  } catch (error) {
+    try { session.dispose(); } catch (_) { /* keep the original error */ }
+    if (!(error instanceof ClaimFailed)) throw error;
+    if (strategy === 'incremental') throw new HydrationMismatch('$', 'an incremental hydration', error.message);
+    return null;
+  }
+  session.commit(root, claimed.listeners);
+  return session;
 }
 
 function executeRender(render, session, props, scope) {
@@ -582,17 +676,28 @@ export function mount(target, Component, props, { scope, replace = false } = {})
 const activeHydrations = new WeakMap();
 
 /** Attach a component to server-rendered HTML whose root element is `root`. */
-export function hydrate(root, Component, props, { scope } = {}) {
+export function hydrate(root, Component, props, { scope, strategy = 'auto' } = {}) {
   checkRoot(root);
+  if (!STRATEGIES.includes(strategy)) throw new TypeError(`Unknown hydration strategy ${strategy}`);
   if (activeHydrations.has(root)) throw new Error('This element is already hydrated');
+  const register = (session, used) => {
+    const handle = { root, strategy: used, dispose() { activeHydrations.delete(root); session.dispose(); } };
+    activeHydrations.set(root, handle);
+    return handle;
+  };
+  if (strategy !== 'exact') {
+    const live = hydrateIncrementally(root, strategy, {
+      component: true,
+      run: session => executeComponent(Component, session, props, scope, { attached: true })
+    });
+    if (live) return register(live, 'incremental');
+  }
   const document = root.ownerDocument;
   const session = createSession({ mode: 'hydrate', document, root: null });
   try {
     const expected = executeComponent(Component, session, props, scope);
     session.commit(root, expected);
-    const handle = { root, dispose() { activeHydrations.delete(root); session.dispose(); } };
-    activeHydrations.set(root, handle);
-    return handle;
+    return register(session, 'exact');
   } catch (error) { return cleanupOnError(session, error); }
 }
 
@@ -600,9 +705,9 @@ export function hydrate(root, Component, props, { scope } = {}) {
  * Hydrate when the server HTML matches; otherwise replace it with a fresh mount.
  * Errors other than HydrationMismatch are rethrown.
  */
-export function hydrateOrMount(root, Component, props, { scope, onMismatch } = {}) {
+export function hydrateOrMount(root, Component, props, { scope, onMismatch, strategy } = {}) {
   try {
-    const handle = hydrate(root, Component, props, { scope });
+    const handle = hydrate(root, Component, props, { scope, strategy });
     return { ...handle, mode: 'hydrated', mismatch: null };
   } catch (error) {
     if (!(error instanceof HydrationMismatch)) throw error;
@@ -641,17 +746,28 @@ export function mountRoot(root, render, props, { scope } = {}) {
  * Hydrate server HTML inside `root`. The render replays into an empty shallow copy
  * of `root` (or a copy of `template`, if the render depends on initial content).
  */
-export function hydrateRoot(root, render, props, { template, scope } = {}) {
+export function hydrateRoot(root, render, props, { template, scope, strategy = 'auto' } = {}) {
   checkRoot(root);
+  if (!STRATEGIES.includes(strategy)) throw new TypeError(`Unknown hydration strategy ${strategy}`);
   if (template) {
     checkRoot(template);
     if (template.ownerDocument !== root.ownerDocument) throw new TypeError('The template belongs to another document');
+  }
+  // Incremental: the root's current children are the template when it is the root itself.
+  if (strategy !== 'exact' && (!template || template === root)) {
+    let result;
+    const live = hydrateIncrementally(root, strategy, {
+      component: false,
+      keepChildren: template === root,
+      run: session => { result = executeRender(render, session, props, scope); }
+    });
+    if (live) return { root, result, strategy: 'incremental', dispose: live.dispose };
   }
   const draft = template ? template.cloneNode(true) : root.cloneNode(false);
   const session = createSession({ mode: 'hydrate', document: root.ownerDocument, root: draft });
   try {
     const result = executeRender(render, session, props, scope);
     session.commit(root);
-    return { root, result, dispose: session.dispose };
+    return { root, result, strategy: 'exact', dispose: session.dispose };
   } catch (error) { return cleanupOnError(session, error); }
 }

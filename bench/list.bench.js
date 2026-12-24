@@ -10,6 +10,7 @@ import { startServer, launchBrowser } from '../test/helpers/browser.js';
 
 const page = `<!doctype html><html><body><div id="host"></div>
 <script type="module">
+if (location.search.includes('noobserver')) globalThis.__noObserver = true;
 import { mount, hydrate, renderToString } from '/src/index.js';
 const N = 1000;
 
@@ -88,7 +89,12 @@ const scenarios = {
   'direct DOM (FluxDOM-style), no server HTML': { run: () => host.append(List(document)) },
   'FluxDOM today: server HTML, then re-render': { setup: () => { host.innerHTML = serverHTML; }, run: () => host.replaceChildren(List(document)) },
   'hydrom mount': { run: () => keep.push(mount(host, List)) },
-  'hydrom hydrate': { setup: () => { host.innerHTML = serverHTML; }, run: () => keep.push(hydrate(host.firstChild, List)) },
+  'hydrom hydrate (default: incremental)': { setup: () => { host.innerHTML = serverHTML; }, run: () => {
+    const handle = hydrate(host.firstChild, List);
+    if (handle.strategy !== 'incremental') throw new Error('expected incremental hydration, got ' + handle.strategy);
+    keep.push(handle);
+  } },
+  'hydrom hydrate (exact)': { setup: () => { host.innerHTML = serverHTML; }, run: () => keep.push(hydrate(host.firstChild, List, {}, { strategy: 'exact' })) },
   'incremental create': { run: () => { const d = incremental(host, 'create'); ListIncremental(d); d.done(); } },
   'incremental hydrate': { setup: () => { host.innerHTML = serverHTML; }, run: () => { const d = incremental(host, 'hydrate'); ListIncremental(d); d.done(); } }
 };
@@ -140,6 +146,25 @@ const measure = async cdp => {
   await tab.close();
 }
 
+// Cold: one hydration in a freshly loaded tab, as on a real page load.
+{
+  const cold = {};
+  for (const name of ['hydrom hydrate (default: incremental)', 'hydrom hydrate (exact)', 'incremental hydrate', 'FluxDOM today: server HTML, then re-render']) {
+    const samples = [];
+    for (let k = 0; k < 7; k++) {
+      const { tab } = await fresh();
+      samples.push(await tab.evaluate(n => { window.setup(n); const t = performance.now(); window.runOnce(n); return performance.now() - t; }, name));
+      await tab.close();
+    }
+    samples.sort((a, b) => a - b);
+    cold[name] = +samples[3].toFixed(2);
+  }
+  console.log('COLD (ms, one run in a fresh tab, median of 7 tabs)');
+  console.table(cold);
+}
+
+if (process.env.BENCH_QUICK) { await browser.close(); await server.close(); process.exit(0); }
+
 // Memory
 const names = await (async () => { const { tab } = await fresh(); const n = await tab.evaluate(() => window.scenarios); await tab.close(); return n; })();
 const rows = {};
@@ -165,7 +190,7 @@ console.table(rows);
   await cdp.send('Profiler.enable');
   await cdp.send('Profiler.setSamplingInterval', { interval: 50 });
   await cdp.send('Profiler.start');
-  await tab.evaluate(() => { for (let r = 0; r < 60; r++) { document.getElementById('host').replaceChildren(); window.setup('hydrom hydrate'); window.runOnce('hydrom hydrate'); } });
+  await tab.evaluate(() => { for (let r = 0; r < 60; r++) { document.getElementById('host').replaceChildren(); window.setup('hydrom hydrate (default: incremental)'); window.runOnce('hydrom hydrate (default: incremental)'); } });
   const { profile } = await cdp.send('Profiler.stop');
   const self = new Map();
   const dt = profile.timeDeltas.reduce((a, b) => a + b, 0) / profile.samples.length;
@@ -178,7 +203,7 @@ console.table(rows);
     self.set(key, (self.get(key) || 0) + count * dt);
   }
   const total = [...self.values()].reduce((a, b) => a + b, 0);
-  console.log('HYDROM HYDRATE profile: top self time');
+  console.log('HYDROM HYDRATE (default) profile: top self time');
   console.table([...self].sort((a, b) => b[1] - a[1]).slice(0, 14).map(([fn, us]) => ({ function: fn, '%': +(100 * us / total).toFixed(1) })));
 }
 await browser.close(); await server.close();
