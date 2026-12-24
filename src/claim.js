@@ -20,7 +20,7 @@
 // At the end, the picture is compared with the page. When they match, the
 // component already holds the real nodes: there is nothing to rebind and no
 // proxy. When anything differs, or the component throws, every attribute write
-// is undone and the caller falls back to exact hydration.
+// is undone and the caller renders the component again instead.
 
 export class ClaimFailed extends Error {
   constructor(reason) {
@@ -1042,4 +1042,11 @@ function undo(state) {
     else element.setAttribute(name, original);
   }
   for (const [node, original] of state.textOriginals) if (node.data !== original) node.data = original;
+}
+
+// In a browser, install the patches as soon as hydrom loads, before the page's
+// own code warms up the engine's caches on the unpatched DOM prototypes. They
+// are removed when the current task ends, as usual.
+if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+  try { ensureInstalled(realmFor(document), ALL); } catch (_) { /* hydrate() installs them later */ }
 }

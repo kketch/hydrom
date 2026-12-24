@@ -2,14 +2,12 @@
 
 export declare const VERSION: string;
 
-/** Thrown by hydrate() when the rendered structure differs from the existing DOM. Nothing is changed. */
+/** Thrown with strategy 'incremental' when the server HTML cannot be hydrated incrementally. Nothing is changed. */
 export declare class HydrationMismatch extends Error {
   readonly name: 'HydrationMismatch';
-  /** Child-index path from the root, e.g. `$/0/2`. */
-  readonly path: string;
-  readonly expected: string;
-  readonly actual: string;
-  constructor(path: string, expected: string, actual: string);
+  /** Why the server HTML could not be hydrated. */
+  readonly reason: string;
+  constructor(reason: string);
 }
 
 /** Information passed to an onMount callback, in the browser only. */
@@ -50,24 +48,18 @@ export interface Handle<R extends Element = Element> {
 }
 
 /**
- * How hydration attaches to the server HTML.
- * - 'incremental': the component runs once against the server's own nodes,
- *   with the DOM's methods patched for that run. No proxies.
- * - 'exact': the component replays into a draft through node proxies, which
- *   are then rebound to the server nodes.
- * - 'auto' (default): incremental, falling back to exact when the component
- *   reads back its own unfinished DOM or the HTML differs.
+ * - 'auto' (default): hydrate incrementally (the component runs once against
+ *   the server's own nodes); when that is not possible, render the component
+ *   again in place of the server HTML.
+ * - 'incremental': throw a HydrationMismatch instead of rendering again.
  */
-export type HydrationStrategy = 'auto' | 'incremental' | 'exact';
+export type HydrationStrategy = 'auto' | 'incremental';
 
 export interface HydrationHandle<R extends Element = Element> extends Handle<R> {
-  /** The strategy that hydrated this root. */
-  strategy: 'incremental' | 'exact';
-}
-
-export interface HydrateOrMountHandle<R extends Element = Element> extends Handle<R> {
-  mode: 'hydrated' | 'mounted';
-  mismatch: HydrationMismatch | null;
+  /** 'incremental': the server nodes were kept. 'rendered': they were replaced. */
+  strategy: 'incremental' | 'rendered';
+  /** Why incremental hydration was not possible, when strategy is 'rendered'. */
+  mismatch: string | null;
 }
 
 /** Render a component to HTML with an injected DOM document (for example LinkeDOM). */
@@ -91,14 +83,6 @@ export declare function hydrate<P>(
   props?: P,
   options?: { scope?: Scope; strategy?: HydrationStrategy }
 ): HydrationHandle;
-
-/** Hydrate if the HTML matches; otherwise replace it with a fresh mount. */
-export declare function hydrateOrMount<P>(
-  root: Element,
-  component: Component<P>,
-  props?: P,
-  options?: { scope?: Scope; strategy?: HydrationStrategy; onMismatch?: (error: HydrationMismatch) => void }
-): HydrateOrMountHandle;
 
 /** Context of a root render: like ComponentTools plus the root element to fill. */
 export interface RootContext extends ComponentTools {
@@ -127,10 +111,10 @@ export declare function mountRoot<P, T>(
   options?: { scope?: Scope }
 ): RootHandle<T>;
 
-/** Hydrate server HTML inside `root`. */
+/** Hydrate server HTML inside `root`. keepChildren: the root's children are content the render does not create. */
 export declare function hydrateRoot<P, T>(
   root: Element,
   render: RootRender<P, T>,
   props?: P,
-  options?: { template?: Element; scope?: Scope; strategy?: HydrationStrategy }
-): RootHandle<T> & { strategy: 'incremental' | 'exact' };
+  options?: { keepChildren?: boolean; scope?: Scope; strategy?: HydrationStrategy }
+): RootHandle<T> & { strategy: 'incremental' | 'rendered'; mismatch: string | null };

@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { parseHTML } from 'linkedom';
 import { renderToHTML, createDocument } from '../src/server.js';
 import * as core from '../src/index.js';
-import { renderToString, hydrate, mount, hydrateOrMount, HydrationMismatch, effectScope, signal, effect } from '../src/signals.js';
+import { renderToString, hydrate, mount, HydrationMismatch, effectScope, signal, effect } from '../src/signals.js';
 import { TodoApp } from './fixtures/todo-app.js';
 
 const props = { title: 'Groceries', items: ['Milk', 'Eggs', 'Bread'] };
@@ -81,32 +81,32 @@ test('dispose removes listeners and stops effects', () => {
   assert.equal(root.querySelector('.status').textContent, '3 of 3 left');
 });
 
-test('a mismatch throws HydrationMismatch and changes nothing', () => {
+test('with strategy "incremental", a mismatch throws HydrationMismatch and changes nothing', () => {
   const { root } = serverThenBrowser();
   root.querySelector('h1').textContent = 'Changed on the client';
   const snapshot = root.outerHTML;
-  assert.throws(() => hydrate(root, TodoApp, props), error => {
+  assert.throws(() => hydrate(root, TodoApp, props, { strategy: 'incremental' }), error => {
     assert.ok(error instanceof HydrationMismatch);
-    assert.match(error.message, /Hydration mismatch at \$\/0\/0/);
+    assert.match(error.reason, /Changed on the client|Groceries/);
     return true;
   });
   assert.equal(root.outerHTML, snapshot);
   assert.equal(root.dataset.mounted, undefined);
 });
 
-test('hydrateOrMount falls back to a fresh mount on mismatch', () => {
+test('by default, a mismatch renders the component again in place of the server HTML', () => {
   const { document, root } = serverThenBrowser();
   root.querySelector('h1').textContent = 'Stale';
-  const seen = [];
-  const result = hydrateOrMount(root, TodoApp, props, { onMismatch: error => seen.push(error) });
-  assert.equal(result.mode, 'mounted');
-  assert.ok(result.mismatch instanceof HydrationMismatch);
-  assert.equal(seen.length, 1);
-  assert.equal(document.querySelector('#app h1').textContent, 'Groceries');
-  assert.equal(document.querySelector('#app').firstElementChild, result.root);
+  const handle = hydrate(root, TodoApp, props);
+  assert.equal(handle.strategy, 'rendered');
+  assert.match(handle.mismatch, /Stale|Groceries/);
+  assert.notEqual(handle.root, root, 'the server root was replaced');
+  assert.equal(document.querySelector('#app').firstElementChild, handle.root);
+  assert.equal(handle.root.querySelector('h1').textContent, 'Groceries');
+  assert.equal(handle.root.dataset.mounted, 'true');
 
   const fresh = serverThenBrowser();
-  assert.equal(hydrateOrMount(fresh.root, TodoApp, props).mode, 'hydrated');
+  assert.equal(hydrate(fresh.root, TodoApp, props).strategy, 'incremental');
 });
 
 test('an element cannot be hydrated twice', () => {
@@ -195,7 +195,7 @@ test('root-render API: render into a root, then hydrate it', () => {
   assert.equal(p.textContent, 'Clicked');
 });
 
-test('custom properties set on nodes during render move to the server nodes', () => {
+test('custom properties set on nodes during render stay on the server nodes', () => {
   const marker = Symbol('instance');
   function Tagged(document, { label }) {
     const root = document.createElement('div');
@@ -209,7 +209,7 @@ test('custom properties set on nodes during render move to the server nodes', ()
   const { root } = serverThenBrowser(Tagged, { label: 'x' });
   const span = root.firstChild;
   assert.equal(span.__data__, undefined, 'nothing is serialized into the HTML');
-  hydrate(root, Tagged, { label: 'x' });
+  assert.equal(hydrate(root, Tagged, { label: 'x' }).strategy, 'incremental');
   assert.deepEqual(span.__data__, { label: 'x' });
   assert.equal(root[marker], 'instance');
 });

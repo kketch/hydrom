@@ -1,6 +1,7 @@
 // D3 in a real browser: Node renders the chart with hydrom, Chromium loads the
-// HTML, and the page hydrates it by importing the same chart module and the
-// unmodified d3 package. Then real clicks and pointer moves drive D3.
+// HTML (shown before any script), and the page hydrates it by importing the
+// same chart module and the unmodified d3 package. D3 reads back its own DOM,
+// so the chart is rendered again in place. Then real clicks and pointer moves drive D3.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { renderToHTML } from 'hydrom/server';
@@ -44,15 +45,19 @@ test('Chromium hydrates the server-rendered D3 chart and D3 keeps working on it'
     assert.equal(await tab.locator('#app').innerHTML(), html);
     assert.equal(await tab.locator('rect').count(), 5);
 
+    await tab.evaluate(() => {
+      document.querySelectorAll('#app *').forEach(node => { node.__server = true; });
+      window.serverCopy = document.querySelector('#app > figure').cloneNode(true);
+    });
+    // D3 reads back its own DOM while rendering (selectAll), so hydrom renders
+    // the chart again in place of the server HTML: the same tree, new nodes.
+    assert.equal(await tab.evaluate(() => window.runHydration()), 'rendered');
+    assert.equal(await tab.evaluate(() => window.serverCopy.isEqualNode(document.querySelector('#app > figure'))), true, 'the same tree');
+    assert.equal(await tab.evaluate(() => [...document.querySelectorAll('#app *')].some(node => node.__server)), false);
+    // Tag the hydrated chart's elements to follow them through D3's updates.
     await tab.evaluate(() => document.querySelectorAll('#app *').forEach((node, i) => { node.__serverIndex = i; }));
-    // D3 reads back its own DOM while rendering (selectAll), so hydrom falls
-    // back to exact hydration, which keeps the server nodes too.
-    assert.equal(await tab.evaluate(() => window.runHydration()), 'exact');
-    assert.equal(await tab.locator('#app').innerHTML(), html, 'hydration changed nothing');
-    assert.equal(await tab.evaluate(() => [...document.querySelectorAll('#app *')].every((node, i) => node.__serverIndex === i)), true,
-      'every element is still the one from the server');
 
-    // A real click: D3's handler gets the datum stored on the server <rect>.
+    // A real click: D3's handler gets the datum stored on the <rect>.
     await tab.locator('rect[aria-label="Thu: 24"]').click();
     assert.equal(await tab.locator('figcaption').textContent(), 'Thu: 24');
     assert.equal(await tab.locator('rect[aria-label="Thu: 24"]').getAttribute('class'), 'selected');
@@ -63,7 +68,7 @@ test('Chromium hydrates the server-rendered D3 chart and D3 keeps working on it'
     await tab.mouse.move(0, 0);
     assert.equal(await tab.locator('output.hover').textContent(), '');
 
-    // Keyed update: the same server <rect> elements, moved by D3.
+    // Keyed update: the same <rect> elements, moved by D3.
     const tags = await tab.evaluate(() => [...document.querySelectorAll('rect')].map(r => r.__serverIndex));
     await tab.locator('button').click();
     const sorted = await tab.evaluate(() => [...document.querySelectorAll('rect')].map(r => [r.__data__.name, r.__serverIndex]));
@@ -71,10 +76,18 @@ test('Chromium hydrates the server-rendered D3 chart and D3 keeps working on it'
     assert.deepEqual(sorted.map(([, tag]) => tag).sort((a, b) => a - b), [...tags].sort((a, b) => a - b));
     assert.equal(await tab.locator('rect[aria-label="Thu: 24"]').getAttribute('class'), 'selected', 'selection survived the sort');
 
-    // dispose() detaches D3's listeners.
-    await tab.evaluate(() => window.handle.dispose());
+    assert.deepEqual(errors, []);
+  } finally {
+    await close();
+  }
+});
+
+test('dispose() removes the listeners D3 added while rendering', async () => {
+  const { page: tab, errors, close } = await openPage(browser, server.origin + '/d3');
+  try {
+    await tab.evaluate(() => { window.runHydration(); window.handle.dispose(); });
     await tab.locator('rect[aria-label="Wed: 7"]').click();
-    assert.equal(await tab.locator('figcaption').textContent(), 'Thu: 24');
+    assert.equal(await tab.locator('figcaption').textContent(), 'Click a bar');
     assert.deepEqual(errors, []);
   } finally {
     await close();

@@ -18,7 +18,7 @@ function page(appHtml, { hydrateProps = props } = {}) {
 <script type="importmap">{"imports":{"alien-signals":"/node_modules/alien-signals/esm/index.mjs"}}</script>
 </head><body><div id="app">${appHtml}</div>
 <script type="module">
-  import { hydrate, hydrateOrMount } from '/src/signals.js';
+  import { hydrate } from '/src/signals.js';
   import { TodoApp } from '/test/fixtures/todo-app.js';
   const props = ${JSON.stringify(hydrateProps)};
   // Exposed so the test decides when hydration happens and can compare nodes around it.
@@ -30,9 +30,9 @@ function page(appHtml, { hydrateProps = props } = {}) {
     window.handle = handle;
     return { before: before.length, after: after.length, same: after.every((node, i) => node === before[i]), strategy: handle.strategy };
   };
-  window.runHydrateOrMount = () => {
-    const result = hydrateOrMount(document.querySelector('#app').firstElementChild, TodoApp, props);
-    return { mode: result.mode, mismatch: result.mismatch?.message ?? null };
+  window.runStrict = () => {
+    try { hydrate(document.querySelector('#app').firstElementChild, TodoApp, props, { strategy: 'incremental' }); return null; }
+    catch (error) { return error.name + ': ' + error.message; }
   };
   window.ready = true;
 </script></body></html>`;
@@ -90,16 +90,17 @@ test('server HTML is complete before scripts, and hydration keeps every node', a
   }
 });
 
-test('in the browser, a mismatch changes nothing and hydrateOrMount re-renders', async () => {
+test('in the browser, stale server HTML is reported or rendered again', async () => {
   const html = renderToHTML(TodoApp, { props: { title: 'Old title', items: ['Milk'] }, scope: effectScope });
   routes.set('/stale', () => page(html));
   const { tab, errors, close } = await open('/stale');
   try {
-    const thrown = await tab.evaluate(() => { try { window.runHydration(); return null; } catch (error) { return `${error.name}: ${error.message}`; } });
-    assert.match(thrown, /^HydrationMismatch: Hydration mismatch at \$\/0\/0/);
+    // strategy 'incremental': reported, nothing changed.
+    assert.match(await tab.evaluate(() => window.runStrict()), /^HydrationMismatch: Hydration mismatch: /);
     assert.equal(await tab.locator('#app').innerHTML(), html, 'nothing changed');
 
-    assert.deepEqual((await tab.evaluate(() => window.runHydrateOrMount())).mode, 'mounted');
+    // Default: rendered again, and it works.
+    assert.equal((await tab.evaluate(() => window.runHydration())).strategy, 'rendered');
     assert.equal(await tab.locator('h1').textContent(), 'Groceries');
     assert.equal(await tab.locator('li').count(), 3);
     await tab.locator('li').first().locator('input').check();

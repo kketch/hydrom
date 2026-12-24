@@ -106,7 +106,6 @@ const scenarios = {
     if (handle.strategy !== 'incremental') throw new Error('expected incremental hydration, got ' + handle.strategy);
     keep.push(handle);
   } },
-  'hydrom hydrate (exact)': { setup: () => { host.innerHTML = serverHTML; }, run: () => keep.push(hydrate(host.firstChild, List, {}, { strategy: 'exact' })) },
   'incremental create': { run: () => { const d = incremental(host, 'create'); ListIncremental(d); d.done(); } },
   'incremental hydrate': { setup: () => { host.innerHTML = serverHTML; }, run: () => { const d = incremental(host, 'hydrate'); ListIncremental(d); d.done(); } }
 };
@@ -161,7 +160,7 @@ const measure = async cdp => {
 // Cold: one hydration in a freshly loaded tab, as on a real page load.
 {
   const cold = {};
-  for (const name of ['hydrom hydrate (default: incremental)', 'hydrom hydrate (exact)', 'incremental hydrate', 'FluxDOM 0.1.0 hydrate', 'FluxDOM 0.1.0 render', 'plain DOM: drop the server HTML, build again']) {
+  for (const name of ['hydrom hydrate (default: incremental)', 'incremental hydrate', 'FluxDOM 0.1.0 hydrate', 'FluxDOM 0.1.0 render', 'plain DOM: drop the server HTML, build again']) {
     const samples = [];
     for (let k = 0; k < 7; k++) {
       const { tab } = await fresh();

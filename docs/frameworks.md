@@ -54,18 +54,16 @@ The full chart, with axes, a keyed update, click handling and `d3.pointer` hover
 
 ## What hydrom does for the library
 
-hydrom has two ways to hydrate (see [How it works](../README.md#how-it-works)). By default it runs the library once against the server's own nodes, with the DOM's methods patched for that run. D3 reads back its own DOM while rendering: `selectAll()` would find the server's finished chart before D3 has created anything. hydrom detects that, undoes everything, and uses the exact strategy instead. Other libraries that only create and append nodes stay on the incremental path.
+By default hydrom runs the library once against the server's own nodes, with the DOM's methods patched for that run, so the library ends up holding the real nodes (see [How it works](../README.md#how-it-works)). A library that only creates and appends nodes hydrates that way and keeps the server's nodes.
 
-With the exact strategy, the library only ever touches nodes through hydrom's proxies: the root you hand it, and everything it creates from that root (through `node.ownerDocument`, `appendChild`, `querySelector` and so on). That's what makes it work without changes:
+D3 reads back its own DOM while rendering: `selectAll()` would find the server's finished chart before D3 has created anything. hydrom detects that, undoes every change, and renders the chart again in place of the server HTML. The server's chart is what people see until then, and hydration finishes before anyone can interact with it. After that:
 
-- **On the server**, the library builds real nodes in a LinkeDOM document. Its `addEventListener` calls are recorded but never attached, and hydrom returns the HTML.
-- **In the browser**, the library runs again into a detached draft, and hydrom compares the draft with the server HTML. If they match, each proxy the library holds is pointed at the matching server node. That includes proxies kept in closures, arrays or the library's own `WeakMap`s.
-- **Data the library stores on nodes** moves with them. D3 keeps each element's datum in `__data__` and its listeners in `__on`. Other libraries keep instance pointers on elements. hydrom copies these custom properties onto the server nodes, so D3's click handlers receive the right datum, and a keyed `.data(…, key).join()` after hydration finds and moves the server's elements instead of creating new ones.
-- **Recorded listeners are attached** to the server nodes. Events reach the library wrapped, so `event.currentTarget` is a proxy the library recognises. Real geometry still works: `d3.pointer` uses `getScreenCTM` on the real SVG.
+- **D3's data is on its nodes.** It keeps each element's datum in `__data__`, so its click handlers receive the right datum, and a keyed `.data(…, key).join()` moves the existing elements instead of creating new ones.
+- **Events and geometry are the real ones.** `d3.pointer` uses `getScreenCTM` on the real SVG.
 - **The document's namespace** is available as `document.documentElement.namespaceURI`, because D3 checks it before creating HTML elements. It is a read-only stand-in: the real `<html>` element is only available in `onMount`.
-- **`dispose()`** removes every listener the library added.
+- **`dispose()`** removes the listeners D3 added while rendering. D3 attaches new ones on later updates; those are the page's own.
 
-If the client renders something different, for example because the data changed, `hydrate` throws `HydrationMismatch` before changing anything. `hydrateOrMount` then re-renders from scratch instead.
+`hydrate(…, { strategy: 'incremental' })` reports why a library can't hydrate incrementally (a `HydrationMismatch`) without changing anything.
 
 ## Web Components
 
@@ -128,7 +126,7 @@ class TaskCard extends HTMLElement {
     const props = { title: this.getAttribute('title') ?? '', done: this.hasAttribute('done') };
     if (!this.shadowRoot) return void (this.hydrom = mountRoot(this, renderTaskCard, props));
     try {
-      this.hydrom = hydrateRoot(this, renderTaskCard, props, { template: this });
+      this.hydrom = hydrateRoot(this, renderTaskCard, props, { keepChildren: true });
     } catch (error) {
       if (error.name !== 'HydrationMismatch') throw error;
       this.hydrom = mountRoot(this, renderTaskCard, props); // stale HTML: render fresh
@@ -139,7 +137,7 @@ customElements.define('task-card', TaskCard);
 ```
 
 - **Read props from attributes**, so the server and the browser start from the same state.
-- **`{ template: this }`** replays the render on a copy of the element that keeps its light DOM (slotted content), so the comparison includes it.
+- **`{ keepChildren: true }`** says the element's light DOM (slotted content) is not created by the render, so it is kept as it is.
 - **Elements created in the browser** have no shadow root yet, so they mount instead.
 - **On a mismatch**, `mountRoot` can still attach a shadow root: on a host whose shadow root came from the HTML, `attachShadow()` returns that root, emptied.
 - **Don't attach the shadow root in the constructor.** hydrom attaches it during render, on the copy it compares against.
@@ -158,7 +156,7 @@ Check these points. A library that meets them works the way D3 does.
 5. **It renders DOM, not pixels.** Canvas and WebGL output can't be sent as HTML, so draw those in `onMount`.
 6. **Its shadow roots are open**, if it uses shadow DOM, and attached through the nodes it was given.
 
-State that the library keeps on nodes is fine, and so are internal maps keyed by nodes: the proxies it holds stay the same objects.
+State that the library keeps on nodes is fine, and so are internal maps keyed by nodes.
 
 ## Adding a tested integration
 

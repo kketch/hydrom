@@ -2,13 +2,14 @@
 
 ## Unreleased
 
-- Incremental hydration is the default. The component runs once against the server's own nodes, with the DOM's methods patched for that synchronous run, so it holds the real nodes with no proxies. When the HTML differs, or the component reads back its own unfinished DOM, every change is undone and exact hydration runs instead.
-- `strategy` option for `hydrate`, `hydrateOrMount` and `hydrateRoot` (`'auto'`, `'incremental'`, `'exact'`); handles report the `strategy` used.
-- `mount`, `mountRoot` and server rendering work on real nodes, without proxies.
-- Exact hydration compares attributes as strings, without sorting or JSON, and walks children through sibling links: about twice as fast.
+- Hydration is incremental: the component runs once against the server's own nodes, with the DOM's methods patched for that synchronous run, so it holds the real nodes. When that is not possible (the HTML differs, or the component reads back its own unfinished DOM), every change is undone and the component is rendered again in place of the server HTML. Handles report `strategy` (`'incremental'` or `'rendered'`) and the `mismatch` reason.
+- `strategy: 'incremental'` makes `hydrate` and `hydrateRoot` throw a `HydrationMismatch` (with a `reason`) instead of rendering again.
+- `hydrateRoot`'s `template` option is replaced by `keepChildren`. `hydrateOrMount` is removed: `hydrate` does it.
+- No proxies anywhere: `mount`, `mountRoot` and server rendering work on real nodes too. `dispose()` removes the listeners added while rendering.
+- In browsers, the DOM patches are installed when hydrom loads (and removed when the task ends), which makes the first hydration faster.
 - Fixed: hydration made the browser keep an `Attr` node for every server attribute, through `element.attributes`.
-- Values typed and boxes ticked before hydration are kept, with either strategy.
-- `npm run bench`: time and memory in Chromium.
+- Values typed and boxes ticked before hydration are kept.
+- `npm run bench`: time and memory in Chromium, compared with FluxDOM 0.1.0.
 - Shadow DOM: server rendering writes shadow roots as Declarative Shadow DOM (`<template shadowrootmode>`), and hydration compares and takes over open shadow roots along with the light DOM. Closed roots render on the server, and hydrating one reports a clear mismatch.
 - Custom elements that render themselves: the rendered tree is connected to the document while it is serialized, so `connectedCallback` runs as on a page, and their own open shadow roots are written too. Hydration leaves a custom element's own shadow root, and attributes it set on itself, to the element.
 - Integration tests with GitHub's `<relative-time>` custom element in Node and Chromium.
@@ -17,7 +18,7 @@
 
 First release, extracted from the rendering engine of Fingers.
 
-- `renderToString`, `mount`, `hydrate` and `hydrateOrMount` for components written as plain DOM code.
+- `renderToString`, `mount` and `hydrate` for components written as plain DOM code.
 - `renderRootToString`, `mountRoot` and `hydrateRoot` for renders that fill an element you provide.
 - `HydrationMismatch`: hydration checks the whole tree first and changes nothing when it differs.
 - `hydrom/signals`: the same API with alien-signals effect scopes, so effects render on the server and stop on `dispose()`.

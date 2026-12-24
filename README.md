@@ -75,20 +75,20 @@ Both are optional peer dependencies. The core (`hydrom`) has no dependencies and
    - `value`, `checked` and `selected` are compared with the server's defaults, so whatever a user typed or ticked before the script ran is kept.
 
    At the end, hydrom checks that the component built exactly the tree on the page, attributes included. Then the listeners are attached and `onMount` callbacks run. Your code holds the real nodes from the start: there is no proxy and nothing to rebind. The patches are removed when the current task ends.
-5. **When that isn't enough**, hydrom undoes every change and falls back to *exact* hydration. That happens when the HTML differs, or when the component reads back its own unfinished DOM while rendering (see below). The component then replays into a detached draft through node proxies, and the draft is compared with the page. If anything differs, a `HydrationMismatch` is thrown **before anything changes**. If not, every node your code holds is rebound to the matching server node, including ones captured in closures and the `dataset`, `classList` and `style` objects, and custom properties set on nodes (such as D3's `__data__`) are copied over.
-6. **`dispose()`** removes the listeners, runs the cleanups returned by `onMount` and stops the effect scope.
+5. **When that isn't possible**, hydrom undoes every change and renders the component again in place of the server HTML. That happens when the HTML differs, or when the component reads back its own unfinished DOM while rendering (see below). The server HTML is shown until then, and hydration runs before anyone can interact with the page, so in practice nothing is lost. `handle.strategy` is `'rendered'` and `handle.mismatch` says why.
+6. **`dispose()`** removes the listeners added while the component rendered, runs the cleanups returned by `onMount` and stops the effect scope. Listeners your code adds later are yours to remove.
 
 `mount()` also works on real nodes. While the component renders, hydrom records its `addEventListener()` calls so that `dispose()` can remove them.
 
 ### Keeping hydration incremental
 
-Incremental hydration is the default, and code that doesn't fit it still hydrates, through the exact fallback. `handle.strategy` says which one ran. To stay on the fast path, while rendering:
+Code that doesn't fit incremental hydration still works: it is rendered again instead. `handle.strategy` says which happened. To keep the server's nodes, while rendering:
 
 - **Create nodes of each kind in page order.** It doesn't matter when they are appended, or whether you create a `<ul>` before its `<li>`s. But creating the second `<p>` of a component before the first one makes the claims cross.
-- **Don't read back your own unfinished DOM.** During incremental hydration, your nodes already hold the server's content. So `selectAll()` and `querySelector()` on your own nodes, `classList.toggle()`, `className += …`, `innerHTML += …` or `if (!el.firstChild)` see the finished page. hydrom detects the difference and falls back.
+- **Don't read back your own unfinished DOM.** During incremental hydration, your nodes already hold the server's content. So `selectAll()` and `querySelector()` on your own nodes, `classList.toggle()`, `className += …`, `innerHTML += …` or `if (!el.firstChild)` see the finished page. hydrom detects the difference and renders again.
 - **Avoid nodes hydrom didn't hand out**: `cloneNode()`, `importNode()`, or cloning `<template>` content into the tree.
 
-`hydrate(root, Component, props, { strategy })` takes `'auto'` (the default), `'incremental'` (a failure throws a `HydrationMismatch` with the reason instead of falling back) or `'exact'`.
+`hydrate(root, Component, props, { strategy: 'incremental' })` throws a `HydrationMismatch` with the reason instead of rendering again, and changes nothing. It's useful in development and tests.
 
 ## Libraries without SSR, such as D3
 
@@ -107,7 +107,7 @@ export function Chart(document, { data }) {
 }
 ```
 
-Render it with `renderToHTML` on the server and `hydrate` it in the browser, as above. D3 reads back its own DOM while rendering (`selectAll()`), so it hydrates through the exact strategy. Its click handlers then receive their data on the server's `<rect>` elements, and keyed updates move those elements instead of replacing them. A separate [Framework integrations](https://github.com/kketch/hydrom/actions/workflows/frameworks.yml) workflow tests this with D3, and with GitHub's `<relative-time>` custom element, in Node and in Chromium on every push.
+Render it with `renderToHTML` on the server and `hydrate` it in the browser, as above. The server's chart shows at once. D3 reads back its own DOM while rendering (`selectAll()`), so hydration renders the chart again in its place, before anyone can interact with it. After that, D3's click handlers receive their data, and keyed updates move the chart's elements instead of replacing them. A separate [Framework integrations](https://github.com/kketch/hydrom/actions/workflows/frameworks.yml) workflow tests this with D3, and with GitHub's `<relative-time>` custom element, in Node and in Chromium on every push.
 
 See [Server rendering and hydration for libraries that don't have it](https://github.com/kketch/hydrom/blob/main/docs/frameworks.md) for how it works, a checklist for other libraries, and how to add a tested integration.
 
@@ -171,11 +171,10 @@ The [guide](https://github.com/kketch/hydrom/blob/main/docs/frameworks.md#web-co
 | --- | --- |
 | `renderToString(Component, { document, props?, scope? })` | Renders to an HTML string with the document you inject. |
 | `mount(target, Component, props?, { replace?, scope? })` | Renders in the browser and appends to `target` (or replaces it). Returns `{ root, dispose }`. |
-| `hydrate(root, Component, props?, { scope?, strategy? })` | Attaches to server HTML whose root element is `root`. Returns `{ root, strategy, dispose }`. Throws `HydrationMismatch`. |
-| `hydrateOrMount(root, Component, props?, { onMismatch?, scope?, strategy? })` | Hydrates, or replaces `root` with a fresh mount on mismatch. Returns `{ root, dispose, mode, mismatch }`. |
+| `hydrate(root, Component, props?, { scope?, strategy? })` | Attaches to server HTML whose root element is `root`, or renders again in its place. Returns `{ root, strategy, mismatch, dispose }`. With `strategy: 'incremental'`, throws `HydrationMismatch` instead. |
 | `renderRootToString(render, { document, root?, props?, scope? })` | Like `renderToString`, for a `render({ document, root, onMount, native }, props)` that fills a root you provide. |
-| `mountRoot(root, render, props?)` / `hydrateRoot(root, render, props?, { template?, strategy? })` | Live and hydrating versions of the above. Return `{ root, result, dispose }`, plus `strategy` for `hydrateRoot`. |
-| `HydrationMismatch` | Error with `path` (child indexes from the root, such as `$/0/2`), `expected` and `actual`. |
+| `mountRoot(root, render, props?)` / `hydrateRoot(root, render, props?, { keepChildren?, strategy? })` | Live and hydrating versions of the above. Return `{ root, result, dispose }`, plus `strategy` and `mismatch` for `hydrateRoot`. `keepChildren`: the root's children are not created by the render (a custom element's light DOM). |
+| `HydrationMismatch` | Error with the `reason` the server HTML could not be hydrated incrementally. |
 
 **Component tools**
 
@@ -215,17 +214,16 @@ The server and the browser must produce the same structure.
 | | Hot | Cold | Memory |
 | --- | --- | --- | --- |
 | Plain DOM calls (no server HTML) | 1.5 ms | — | 5.17 MB |
-| Plain DOM: drop the server HTML, build again | 1.6 ms | 2.3 ms | 5.17 MB |
-| [FluxDOM](https://fluxdom.onuracar.dev/) 0.1.0, render | 3.9 ms | 6.7 ms | 5.22 MB |
-| FluxDOM 0.1.0, hydrate (wipes the server HTML and renders again) | 4.0 ms | 7.1 ms | 5.21 MB |
-| hydrom `mount()` | 1.9 ms | — | 5.20 MB |
-| hydrom `hydrate()`, incremental (default) | 2.4 ms | 11.1 ms | 5.18 MB |
-| hydrom `hydrate()`, exact | 9.3 ms | 22.0 ms | 6.54 MB |
-| Reference: hand-written walk with a fixed open/close API, in page order | 1.1 ms | 3.1 ms | 5.33 MB |
+| Plain DOM: drop the server HTML, build again | 1.6 ms | 1.8 ms | 5.17 MB |
+| [FluxDOM](https://fluxdom.onuracar.dev/) 0.1.0, render | 4.0 ms | 6.6 ms | 5.22 MB |
+| FluxDOM 0.1.0, hydrate (wipes the server HTML and renders again) | 4.1 ms | 6.2 ms | 5.22 MB |
+| hydrom `mount()` | 1.7 ms | — | 5.20 MB |
+| hydrom `hydrate()` | 2.3 ms | 9.3 ms | 5.18 MB |
+| Reference: hand-written walk with a fixed open/close API, in page order | 1.1 ms | 2.7 ms | 5.33 MB |
 
 The FluxDOM rows run [`bench/fluxdom/List.flow`](bench/fluxdom/List.flow), compiled by FluxDOM's own compiler, on its runtime. Its `hydrate()` empties the root and renders again, so the server's nodes are replaced. Its server package cannot render `{#each}` yet, so its "server HTML" is its own client output.
 
-These numbers come from a two-core machine and vary by about ±15% from run to run. Incremental hydration keeps every server node, with no extra memory after it finishes. Most of its cold time is the JavaScript engine compiling and warming up hydrom's code on the first run. The reference walk is faster because it only supports its own API, while hydrom accepts any DOM calls. FluxDOM's compiled output is smaller code, so it starts faster cold. Hot, it is slower than plain DOM calls because every text node gets its own effect.
+These numbers come from a two-core machine and vary by about ±15% from run to run. hydrom's hydration keeps every server node, with no extra memory after it finishes. Most of its cold time is the JavaScript engine compiling and warming up hydrom's code on the first run. The reference walk is faster because it only supports its own API, while hydrom accepts any DOM calls. FluxDOM's compiled output is smaller code, so it starts faster cold. Hot, it is slower than plain DOM calls because every text node gets its own effect.
 
 ## Tests
 

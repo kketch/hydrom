@@ -1,7 +1,7 @@
-// Incremental hydration (the default): the component runs once against the
-// server's own nodes, so it holds the real nodes, with no proxies. Code whose
-// behaviour depends on reading back its own unfinished DOM, or HTML that
-// differs, falls back to exact hydration with every change undone.
+// Incremental hydration: the component runs once against the server's own
+// nodes, so it holds the real nodes, with no proxies. Code whose behaviour
+// depends on reading back its own unfinished DOM, or HTML that differs, is
+// rendered again instead, after every change is undone.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseHTML } from 'linkedom';
@@ -73,26 +73,28 @@ function OutOfOrder(document) {
   return root;
 }
 
-test('code that creates nodes out of page order falls back to exact hydration', () => {
+test('code that creates nodes out of page order is rendered again', () => {
   const html = renderToHTML(OutOfOrder);
-  const { window, root } = browser(html);
-  const first = root.firstChild;
+  const { document, window, root } = browser(html);
   const handle = hydrate(root, OutOfOrder);
-  assert.equal(handle.strategy, 'exact');
-  assert.equal(root.firstChild, first, 'the server nodes are kept');
+  assert.equal(handle.strategy, 'rendered');
+  assert.match(handle.mismatch, /.+/);
+  assert.equal(document.querySelector('#app').firstElementChild, handle.root);
+  assert.equal(handle.root.outerHTML, html, 'the same HTML, as new nodes');
+  const first = handle.root.firstChild;
   click(window, first);
   assert.equal(first.dataset.clicks, '1', 'one listener, not one per attempt');
-  assert.equal(root.outerHTML, html.replace('<p>first', '<p data-clicks="1">first'));
 });
 
-test('strategy "incremental" reports the reason instead of falling back', () => {
-  const { root } = browser(renderToHTML(OutOfOrder));
+test('strategy "incremental" reports the reason instead of rendering again', () => {
+  const html = renderToHTML(OutOfOrder);
+  const { root } = browser(html);
   assert.throws(() => hydrate(root, OutOfOrder, {}, { strategy: 'incremental' }), error => {
     assert.ok(error instanceof HydrationMismatch);
-    assert.match(error.message, /expected an incremental hydration/);
+    assert.match(error.message, /^Hydration mismatch: /);
     return true;
   });
-  assert.equal(hydrate(root, OutOfOrder, {}, { strategy: 'exact' }).strategy, 'exact');
+  assert.equal(root.outerHTML, html, 'nothing changed');
 });
 
 test('a failed pass undoes every attribute and text change', () => {
@@ -107,7 +109,7 @@ test('a failed pass undoes every attribute and text change', () => {
   }
   const server = '<div data-state="server" class="a">server</div>';
   const { root } = browser(server);
-  assert.throws(() => hydrate(root, Rewriter, { variant: 'b' }), HydrationMismatch);
+  assert.throws(() => hydrate(root, Rewriter, { variant: 'b' }, { strategy: 'incremental' }), HydrationMismatch);
   assert.equal(root.outerHTML, server);
 });
 
