@@ -1,6 +1,6 @@
 name: Framework integrations
 
-# hydrom adding server rendering and hydration to libraries that have none.
+# hydrom adding server rendering and hydration to code that has none of its own.
 # Each job renders an unmodified library's output on the server, then hydrates
 # that HTML with the same code.
 
@@ -14,12 +14,15 @@ permissions:
   contents: read
 
 jobs:
-  d3-node:
-    name: D3 · server render → hydration (Node ${{ matrix.node }})
+  node:
+    name: ${{ matrix.framework.name }} · server render → hydration (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
+        framework:
+          - { id: d3, name: D3 }
+          - { id: relative-time, name: "GitHub relative-time element (shadow DOM)" }
         node: [18, 24]
     steps:
       - uses: actions/checkout@v6
@@ -28,13 +31,19 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
-      - name: Render a D3 chart on the server, hydrate it with the same code
-        run: npm run test:frameworks
+      - name: Render on the server, hydrate with the same code
+        run: node --test --test-reporter=spec test/frameworks/${{ matrix.framework.id }}/${{ matrix.framework.id }}.test.js
 
-  d3-browser:
-    name: D3 · server render → hydration in Chromium
+  browser:
+    name: ${{ matrix.framework.name }} · server render → hydration in Chromium
     # Playwright installs its Chromium only on the Ubuntu versions it supports.
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        framework:
+          - { id: d3, name: D3 }
+          - { id: relative-time, name: "GitHub relative-time element (shadow DOM)" }
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -43,5 +52,5 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npx playwright install --with-deps chromium
-      - name: Node renders the D3 chart, Chromium hydrates it, D3 keeps running
-        run: npm run test:frameworks:browser
+      - name: Node renders the page, Chromium hydrates it with the same code
+        run: node --test --test-reporter=spec test/frameworks/${{ matrix.framework.id }}/${{ matrix.framework.id }}.browser.test.js

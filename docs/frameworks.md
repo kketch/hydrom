@@ -4,7 +4,10 @@ Most DOM libraries have no server rendering, and none of them can hydrate. You c
 
 hydrom gives these libraries both halves: server rendering, and a handover to the browser that keeps the server's nodes. The library's code doesn't change. You wrap it in a hydrom component, and hydrom runs it the same way on both sides.
 
-[D3](https://d3js.org) is the tested example. It is one of the most used DOM libraries, and it has no server rendering or hydration of its own. The [Framework integrations workflow](../.github/workflows/frameworks.yml) checks it on every push.
+Two integrations are tested by the [Framework integrations workflow](../.github/workflows/frameworks.yml) on every push:
+
+- [D3](https://d3js.org), one of the most used DOM libraries. It can draw on a server through a fake DOM, but it can't hydrate what it drew.
+- GitHub's [`<relative-time>`](#web-components), a custom element with shadow DOM that github.com uses for its timestamps. Custom elements have no server rendering of their own: browsers can parse a shadow root from HTML, but nothing writes that HTML for them.
 
 ## The pattern
 
@@ -62,6 +65,86 @@ The library only ever touches nodes through hydrom's proxies: the root you hand 
 
 If the client renders something different, for example because the data changed, `hydrate` throws `HydrationMismatch` before changing anything. `hydrateOrMount` then re-renders from scratch instead.
 
+## Web Components
+
+Custom elements with shadow DOM are the platform's own component model, and they come with no server rendering. Browsers can parse a shadow root from HTML (Declarative Shadow DOM), but nothing writes that HTML or connects an element's code to it afterwards. hydrom handles two kinds of custom elements.
+
+### Custom elements from libraries
+
+Most custom elements render themselves. Their constructor attaches a shadow root, and their lifecycle callbacks fill it, with no hydrom involved. hydrom server-renders pages that use them, their shadow roots included, and hydrates the page around them. The tested example is GitHub's [`<relative-time>`](https://github.com/github/relative-time-element), unmodified ([`commit-list.js`](../test/frameworks/relative-time/commit-list.js)).
+
+**On the server**, the element must run:
+
+- Its module reads `globalThis.HTMLElement` and `Event` when it loads, defines itself on `globalThis.customElements`, and creates nodes with the global `document`. Give it LinkeDOM's window for those globals, import it afterwards, and render into that window's `document`, as [`server-dom.js`](../test/frameworks/relative-time/server-dom.js) does.
+- hydrom connects the rendered tree to the document while it serializes, then removes it. Elements that render in `connectedCallback` (as `<relative-time>` does) are rendered by then.
+- hydrom writes each custom element's open shadow root as `<template shadowrootmode="open">`, next to the ones your own components create.
+- The element's output has to be deterministic too. The test uses absolute dates with a fixed time zone, not "3 days ago". Relative formats also start the element's shared refresh timer while it is connected. Once the tree is removed, the timer stops at its next tick, at most an hour later, but until then it can keep a one-off build script running.
+
+**In the browser**, the parser builds the shadow roots, so the dates show before any script. Then:
+
+- **The element** takes its server-rendered shadow root over when its module loads. `<relative-time>` checks `this.shadowRoot` in its constructor and reuses it, and it updates its `<span part="root">` in place. Elements that always call `attachShadow()` get their declarative root back, emptied, and render again.
+- **hydrom** hydrates your component, before or after the element is defined. It doesn't compare or take over a shadow root that a custom element attached itself. It also ignores attributes a custom element set on itself (`<relative-time>` adds `title`). Attributes your code set must still match.
+- After hydration, your code controls the element through the server's own node: setting `time-zone` makes `<relative-time>` redraw. Listeners for the element's events (`relative-time-updated`) are attached as usual.
+
+### Custom elements you write
+
+To give your own element server rendering and hydration, build its shadow root in a hydrom render function. Each element then hydrates itself when the browser upgrades it.
+
+**The render function** builds the element's shadow root. It uses the root-render API, so `root` is the element itself:
+
+```js
+export function renderTaskCard({ document, root, onMount }, { title, done }) {
+  const shadow = root.attachShadow({ mode: 'open' });
+  const style = document.createElement('style');
+  style.textContent = ':host([done]) .title { text-decoration: line-through }';
+  const box = document.createElement('input');
+  box.type = 'checkbox';
+  box.checked = done;
+  const label = document.createElement('span');
+  label.className = 'title';
+  label.textContent = title;
+  shadow.append(style, box, label, document.createElement('slot'));
+  box.addEventListener('change', () => root.toggleAttribute('done', box.checked));
+}
+```
+
+**On the server**, render each element into a host you create:
+
+```js
+const host = document.createElement('task-card');
+host.setAttribute('title', 'Publish');
+const html = renderRootToString(renderTaskCard, { document, root: host, props: { title: 'Publish', done: false } });
+// <task-card title="Publish"><template shadowrootmode="open">…</template></task-card>
+```
+
+**In the browser**, the parser turns each `<template shadowrootmode>` into the element's shadow root, so the cards show with their styles before any script. When the element is defined, each card hydrates itself:
+
+```js
+class TaskCard extends HTMLElement {
+  connectedCallback() {
+    if (this.hydrom) return;                       // render once; moving an element keeps it
+    const props = { title: this.getAttribute('title') ?? '', done: this.hasAttribute('done') };
+    if (!this.shadowRoot) return void (this.hydrom = mountRoot(this, renderTaskCard, props));
+    try {
+      this.hydrom = hydrateRoot(this, renderTaskCard, props, { template: this });
+    } catch (error) {
+      if (error.name !== 'HydrationMismatch') throw error;
+      this.hydrom = mountRoot(this, renderTaskCard, props); // stale HTML: render fresh
+    }
+  }
+}
+customElements.define('task-card', TaskCard);
+```
+
+- **Read props from attributes**, so the server and the browser start from the same state.
+- **`{ template: this }`** replays the render on a copy of the element that keeps its light DOM (slotted content), so the comparison includes it.
+- **Elements created in the browser** have no shadow root yet, so they mount instead.
+- **On a mismatch**, `mountRoot` can still attach a shadow root: on a host whose shadow root came from the HTML, `attachShadow()` returns that root, emptied.
+- **Don't attach the shadow root in the constructor.** hydrom attaches it during render, on the copy it compares against.
+- **Use open shadow roots.** Closed ones are rendered, but can't be hydrated.
+
+The core tests cover this pattern ("an element that hydrates its own shadow root", in [`test/shadow-dom.test.js`](../test/shadow-dom.test.js)).
+
 ## Will it work with another library?
 
 Check these points. A library that meets them works the way D3 does.
@@ -71,15 +154,16 @@ Check these points. A library that meets them works the way D3 does.
 3. **Its first render is synchronous.** Animations and anything scheduled with `requestAnimationFrame`, timers or promises belong in `onMount`, which runs only in the browser after hydration. In D3, start transitions there or from event handlers.
 4. **Its output is deterministic.** It must not measure layout (`getBBox`, `getComputedStyle`, `offsetWidth`) or read the clock or `Math.random()` during render. Pass sizes and seeds in as props, and do measuring in `onMount`.
 5. **It renders DOM, not pixels.** Canvas and WebGL output can't be sent as HTML, so draw those in `onMount`.
+6. **Its shadow roots are open**, if it uses shadow DOM, and attached through the nodes it was given.
 
 State that the library keeps on nodes is fine, and so are internal maps keyed by nodes: the proxies it holds stay the same objects.
 
 ## Adding a tested integration
 
-Copy [`test/frameworks/d3`](../test/frameworks/d3) as a starting point:
+Copy [`test/frameworks/d3`](../test/frameworks/d3) or [`test/frameworks/relative-time`](../test/frameworks/relative-time) as a starting point:
 
 - a component that uses the library unmodified;
 - a Node test (`d3.test.js`): render with `renderToHTML`, parse the HTML into a separate LinkeDOM document, hydrate it, and check that the nodes are the server's and the library's interactions work;
 - a browser test (`d3.browser.test.js`): Node serves the rendered page, and Chromium hydrates it by importing the same module. `importMapFor(name)` in [`test/helpers/browser.js`](../test/helpers/browser.js) maps the library and its dependencies for the browser.
 
-Then add a job for it to [`frameworks.yml`](../.github/workflows/frameworks.yml).
+Name the tests `<name>.test.js` and `<name>.browser.test.js`, then add `{ id: <name>, name: … }` to both matrices in [`frameworks.yml`](../.github/workflows/frameworks.yml).

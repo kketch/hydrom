@@ -88,9 +88,61 @@ export function Chart(document, { data }) {
 }
 ```
 
-Render it with `renderToHTML` on the server and `hydrate` it in the browser, as above. D3's click handlers then receive their data on the server's `<rect>` elements, and keyed updates move those elements instead of replacing them. A separate [Framework integrations](https://github.com/kketch/hydrom/actions/workflows/frameworks.yml) workflow tests this with D3 in Node and in Chromium on every push.
+Render it with `renderToHTML` on the server and `hydrate` it in the browser, as above. D3's click handlers then receive their data on the server's `<rect>` elements, and keyed updates move those elements instead of replacing them. A separate [Framework integrations](https://github.com/kketch/hydrom/actions/workflows/frameworks.yml) workflow tests this with D3, and with GitHub's `<relative-time>` custom element, in Node and in Chromium on every push.
 
 See [Server rendering and hydration for libraries that don't have it](https://github.com/kketch/hydrom/blob/main/docs/frameworks.md) for how it works, a checklist for other libraries, and how to add a tested integration.
+
+## Shadow DOM and Web Components
+
+Components can use shadow DOM. On the server, hydrom writes each shadow root as [Declarative Shadow DOM](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/template#shadowrootmode), a `<template shadowrootmode="open">` inside its host. The browser turns it back into a real shadow root while parsing, so the content and its scoped styles show before any JavaScript runs. Hydration then compares and takes over the shadow roots along with the light DOM.
+
+```js
+function Card(document, { title }) {
+  const host = document.createElement('div');
+  const shadow = host.attachShadow({ mode: 'open' });
+  const style = document.createElement('style');
+  style.textContent = 'h2 { color: rebeccapurple }';
+  const heading = document.createElement('h2');
+  heading.textContent = title;
+  shadow.append(style, heading, document.createElement('slot'));
+  return host;
+}
+// renderToHTML(Card, { props: { title: 'Hi' } })
+// <div><template shadowrootmode="open"><style>…</style><h2>Hi</h2><slot></slot></template></div>
+```
+
+- **Open roots only for hydration.** Closed roots are rendered on the server, but hydrating one throws a `HydrationMismatch` that says so, because a closed root from the HTML can't be reached.
+- **The HTML must go through the HTML parser**: a page load, `setHTMLUnsafe()` or `Document.parseHTMLUnsafe()`. `innerHTML` ignores `<template shadowrootmode>`, and hydration then reports the missing shadow root.
+- **For custom elements you write with hydrom,** attach the shadow root during render, not in the constructor.
+
+### Custom elements from libraries
+
+Custom elements from libraries render themselves: their own code attaches a shadow root and fills it. hydrom renders a page that uses them on the server, their shadow roots included, then hydrates the page around them. Each element's insides are left to the element.
+
+GitHub's [`<relative-time>`](https://github.com/github/relative-time-element) element, which github.com uses for its timestamps, is the tested example:
+
+```js
+function CommitList(document, { commits, timeZone }) {
+  const list = document.createElement('ul');
+  const times = commits.map(commit => {
+    const item = document.createElement('li');
+    const time = document.createElement('relative-time');
+    time.setAttribute('datetime', commit.date);
+    time.setAttribute('format', 'datetime');  // absolute dates render the same everywhere
+    time.setAttribute('time-zone', timeZone);
+    item.append(time);
+    list.append(item);
+    return time;
+  });
+  list.addEventListener('relative-time-updated', () => { /* the element's own event */ });
+  return list;
+}
+```
+
+- **On the server,** the element must be defined in the document hydrom renders into, with LinkeDOM's window as the globals it reads when it loads. [`server-dom.js`](https://github.com/kketch/hydrom/blob/main/test/frameworks/relative-time/server-dom.js) shows the setup. hydrom connects the rendered tree to that document while it serializes, so each element runs its `connectedCallback` and renders, as it would on a page. Then hydrom writes the element's open shadow root into the HTML.
+- **In the browser,** the dates show before any script. When the element's module loads, it reuses its server-rendered shadow root. hydrom hydrates the component either before or after that, and leaves each element's own shadow root, and any attributes it set on itself (like `title`), to the element. Every attribute your code set is still compared.
+
+The [guide](https://github.com/kketch/hydrom/blob/main/docs/frameworks.md#web-components) also shows how to write your own custom element that hydrates itself with hydrom.
 
 ## API
 
@@ -143,15 +195,17 @@ The server and the browser must produce the same structure.
 
 - **Node** (`test/ssr-hydration.test.js`): `renderToHTML` produces HTML on a server LinkeDOM document. The HTML is parsed into a separate document and hydrated with the same component. The tests check that every node is the server's own node, that the HTML is unchanged, that events and signal updates work, that `dispose` works, that a mismatch changes nothing, and the fallback mount.
 - **Chromium** (`test/browser/browser.test.js`, via Playwright): Node serves the server-rendered page. Chromium loads it and hydrates it with the same module. The test tags each server node, checks the tags survive hydration, and then clicks and types for real.
+- **Shadow DOM** (`test/shadow-dom.test.js`): Declarative Shadow DOM output, nested shadow roots, hydration inside shadow roots, mismatches, closed roots.
 - **D3** (`test/frameworks/d3`, in the Framework integrations workflow): an unmodified D3 bar chart is rendered on the server and hydrated in Node and in Chromium. The tests check that the SVG nodes are kept, that click handlers get their data, that `d3.pointer` hover works, and that a keyed sort moves the server's elements.
+- **GitHub's `<relative-time>`** (`test/frameworks/relative-time`, same workflow): a component using the unmodified element is rendered on the server, shadow roots included, and hydrated in Node and in Chromium. The element can be defined before or after hydration. The tests check that the dates show before any script, that the app's nodes and the element's shadow roots are kept, and that a real click makes the element redraw in place.
 
 ```sh
 npm test               # Node
 npm run test:types     # TypeScript declarations
 npx playwright install chromium
 npm run test:browser   # real browser (set CHROME_PATH to use an installed Chrome)
-npm run test:frameworks           # D3, in Node
-npm run test:frameworks:browser   # D3, in Chromium
+npm run test:frameworks           # D3 and <relative-time>, in Node
+npm run test:frameworks:browser   # D3 and <relative-time>, in Chromium
 npm run example        # counter example on http://localhost:3000
 ```
 

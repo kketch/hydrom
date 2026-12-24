@@ -54,8 +54,8 @@
   "scripts": {
     "test": "node --test --test-reporter=spec test/*.test.js",
     "test:browser": "node --test --test-reporter=spec test/browser/*.test.js",
-    "test:frameworks": "node --test --test-reporter=spec test/frameworks/d3/d3.test.js",
-    "test:frameworks:browser": "node --test --test-reporter=spec test/frameworks/d3/d3.browser.test.js",
+    "test:frameworks": "node --test --test-reporter=spec test/frameworks/d3/d3.test.js test/frameworks/relative-time/relative-time.test.js",
+    "test:frameworks:browser": "node --test --test-reporter=spec test/frameworks/d3/d3.browser.test.js test/frameworks/relative-time/relative-time.browser.test.js",
     "test:types": "tsc -p tsconfig.json",
     "test:all": "npm test && npm run test:types && npm run test:browser && npm run test:frameworks && npm run test:frameworks:browser",
     "example": "node examples/counter/server.js"
@@ -73,6 +73,7 @@
     }
   },
   "devDependencies": {
+    "@github/relative-time-element": "^5.5.0",
     "alien-signals": "^3.2.1",
     "d3": "^7.9.2",
     "linkedom": "^0.18.15",
