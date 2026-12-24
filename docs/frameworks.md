@@ -1,0 +1,85 @@
+# Server rendering and hydration for libraries that don't have it
+
+Most DOM libraries have no server rendering, and none of them can hydrate. You can render their output on a server with a fake DOM such as jsdom or LinkeDOM, but the browser then gets static HTML. The library has never seen those nodes, so it has to throw them away and draw everything again. Its event handlers, its data and its references all belong to the new nodes.
+
+hydrom gives these libraries both halves: server rendering, and a handover to the browser that keeps the server's nodes. The library's code doesn't change. You wrap it in a hydrom component, and hydrom runs it the same way on both sides.
+
+[D3](https://d3js.org) is the tested example. It is one of the most used DOM libraries, and it has no server rendering or hydration of its own. The [Framework integrations workflow](../.github/workflows/frameworks.yml) checks it on every push.
+
+## The pattern
+
+A hydrom component receives a `document` and returns a root element. Create the root with that document, give the root to the library, and return it.
+
+```js
+import * as d3 from 'd3';
+
+export function BarChart(document, { data }) {
+  const root = document.createElement('figure');
+
+  const svg = d3.select(root).append('svg').attr('viewBox', '0 0 480 240');
+  const x = d3.scaleBand().domain(data.map(d => d.name)).range([40, 470]).padding(0.1);
+  const y = d3.scaleLinear().domain([0, d3.max(data, d => d.value)]).range([210, 10]);
+
+  svg.selectAll('rect')
+    .data(data, d => d.name)
+    .join('rect')
+    .attr('x', d => x(d.name))
+    .attr('y', d => y(d.value))
+    .attr('width', x.bandwidth())
+    .attr('height', d => 210 - y(d.value))
+    .on('click', (event, d) => console.log(d.name));
+
+  return root;
+}
+```
+
+On the server:
+
+```js
+import { renderToHTML } from 'hydrom/server';
+const html = renderToHTML(BarChart, { props: { data } });
+```
+
+In the browser, with the same module:
+
+```js
+import { hydrate } from 'hydrom';
+hydrate(document.querySelector('#chart > figure'), BarChart, { data });
+```
+
+The full chart, with axes, a keyed update, click handling and `d3.pointer` hover, is in [`test/frameworks/d3/bar-chart.js`](../test/frameworks/d3/bar-chart.js).
+
+## What hydrom does for the library
+
+The library only ever touches nodes through hydrom's proxies: the root you hand it, and everything it creates from that root (through `node.ownerDocument`, `appendChild`, `querySelector` and so on). That's what makes it work without changes:
+
+- **On the server**, the library builds real nodes in a LinkeDOM document. Its `addEventListener` calls are recorded but never attached, and hydrom returns the HTML.
+- **In the browser**, the library runs again into a detached draft, and hydrom compares the draft with the server HTML. If they match, each proxy the library holds is pointed at the matching server node. That includes proxies kept in closures, arrays or the library's own `WeakMap`s.
+- **Data the library stores on nodes** moves with them. D3 keeps each element's datum in `__data__` and its listeners in `__on`. Other libraries keep instance pointers on elements. hydrom copies these custom properties onto the server nodes, so D3's click handlers receive the right datum, and a keyed `.data(…, key).join()` after hydration finds and moves the server's elements instead of creating new ones.
+- **Recorded listeners are attached** to the server nodes. Events reach the library wrapped, so `event.currentTarget` is a proxy the library recognises. Real geometry still works: `d3.pointer` uses `getScreenCTM` on the real SVG.
+- **The document's namespace** is available as `document.documentElement.namespaceURI`, because D3 checks it before creating HTML elements. It is a read-only stand-in: the real `<html>` element is only available in `onMount`.
+- **`dispose()`** removes every listener the library added.
+
+If the client renders something different, for example because the data changed, `hydrate` throws `HydrationMismatch` before changing anything. `hydrateOrMount` then re-renders from scratch instead.
+
+## Will it work with another library?
+
+Check these points. A library that meets them works the way D3 does.
+
+1. **It creates nodes from the nodes or document it is given.** That means `parent.ownerDocument.createElement(...)`, a `document` option, or methods on the root you pass. A library that always calls the global `document.createElement` bypasses hydrom, so its nodes can't be tracked. Look for an option to pass a document or container.
+2. **It finds elements from the root, not from the global document.** In D3, use `d3.select(root)` and `selection.select(...)`, not `d3.select('#chart')`. A string selector searches the whole page, outside the component.
+3. **Its first render is synchronous.** Animations and anything scheduled with `requestAnimationFrame`, timers or promises belong in `onMount`, which runs only in the browser after hydration. In D3, start transitions there or from event handlers.
+4. **Its output is deterministic.** It must not measure layout (`getBBox`, `getComputedStyle`, `offsetWidth`) or read the clock or `Math.random()` during render. Pass sizes and seeds in as props, and do measuring in `onMount`.
+5. **It renders DOM, not pixels.** Canvas and WebGL output can't be sent as HTML, so draw those in `onMount`.
+
+State that the library keeps on nodes is fine, and so are internal maps keyed by nodes: the proxies it holds stay the same objects.
+
+## Adding a tested integration
+
+Copy [`test/frameworks/d3`](../test/frameworks/d3) as a starting point:
+
+- a component that uses the library unmodified;
+- a Node test (`d3.test.js`): render with `renderToHTML`, parse the HTML into a separate LinkeDOM document, hydrate it, and check that the nodes are the server's and the library's interactions work;
+- a browser test (`d3.browser.test.js`): Node serves the rendered page, and Chromium hydrates it by importing the same module. `importMapFor(name)` in [`test/helpers/browser.js`](../test/helpers/browser.js) maps the library and its dependencies for the browser.
+
+Then add a job for it to [`frameworks.yml`](../.github/workflows/frameworks.yml).

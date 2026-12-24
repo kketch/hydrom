@@ -1,6 +1,7 @@
 # hydrom
 
 [![CI](https://github.com/kketch/hydrom/actions/workflows/ci.yml/badge.svg)](https://github.com/kketch/hydrom/actions/workflows/ci.yml)
+[![Framework integrations](https://github.com/kketch/hydrom/actions/workflows/frameworks.yml/badge.svg)](https://github.com/kketch/hydrom/actions/workflows/frameworks.yml)
 [![npm](https://img.shields.io/npm/v/hydrom.svg)](https://www.npmjs.com/package/hydrom)
 
 Server-render plain DOM code and hydrate it in the browser. No framework, no JSX, no compiler, no virtual DOM.
@@ -65,10 +66,31 @@ Both are optional peer dependencies. The core (`hydrom`) has no dependencies and
 ## How it works
 
 1. **Components are plain functions** `(document, props, { onMount, native }) => Element`. They return one root element that is not yet attached to a page.
-2. **The `document` they get is a scoped facade.** Nothing global is patched. It creates nodes, and its `querySelector`, `querySelectorAll` and `getElementById` only search inside the component.
+2. **The `document` they get is a scoped facade.** Nothing global is patched. It creates nodes, and its `querySelector`, `querySelectorAll` and `getElementById` only search inside the component. `documentElement` is a read-only stand-in that only reports the document's namespace.
 3. **On the server** (`renderToString`), the component builds real nodes in the document you pass, for example a LinkeDOM document. Listeners are recorded but never attached. Initial form state (`value`, `checked`, `selected`) is written into attributes, so it appears in the HTML.
-4. **In the browser** (`hydrate`), the component runs again into a detached draft. hydrom compares the draft with the server DOM: node types, names, namespaces, attributes, text, comments, `<template>` content and the number of children. If anything differs, it throws a `HydrationMismatch` **before changing anything**. If they match, every node your code holds, including ones captured in closures and the `dataset`, `classList` and `style` objects, is rebound to the matching server node. Then listeners are attached and `onMount` callbacks run.
+4. **In the browser** (`hydrate`), the component runs again into a detached draft. hydrom compares the draft with the server DOM: node types, names, namespaces, attributes, text, comments, `<template>` content and the number of children. If anything differs, it throws a `HydrationMismatch` **before changing anything**. If they match, every node your code holds, including ones captured in closures and the `dataset`, `classList` and `style` objects, is rebound to the matching server node. Custom properties set on nodes during render (such as D3's `__data__`) are copied onto the server nodes. Then listeners are attached and `onMount` callbacks run.
 5. **`dispose()`** removes the listeners, runs the cleanups returned by `onMount` and stops the effect scope.
+
+## Libraries without SSR, such as D3
+
+hydrom also gives server rendering and hydration to DOM libraries that have neither. Wrap the library's code in a component: create the root with hydrom's `document`, hand the root to the library, and return it. The library's code stays the same.
+
+```js
+import * as d3 from 'd3';
+
+export function Chart(document, { data }) {
+  const root = document.createElement('figure');
+  d3.select(root).append('svg')
+    .selectAll('rect').data(data, d => d.name).join('rect')
+    .attr('x', (d, i) => i * 20).attr('width', 18).attr('height', d => d.value)
+    .on('click', (event, d) => console.log(d.name));
+  return root;
+}
+```
+
+Render it with `renderToHTML` on the server and `hydrate` it in the browser, as above. D3's click handlers then receive their data on the server's `<rect>` elements, and keyed updates move those elements instead of replacing them. A separate [Framework integrations](https://github.com/kketch/hydrom/actions/workflows/frameworks.yml) workflow tests this with D3 in Node and in Chromium on every push.
+
+See [Server rendering and hydration for libraries that don't have it](https://github.com/kketch/hydrom/blob/main/docs/frameworks.md) for how it works, a checklist for other libraries, and how to add a tested integration.
 
 ## API
 
@@ -121,12 +143,15 @@ The server and the browser must produce the same structure.
 
 - **Node** (`test/ssr-hydration.test.js`): `renderToHTML` produces HTML on a server LinkeDOM document. The HTML is parsed into a separate document and hydrated with the same component. The tests check that every node is the server's own node, that the HTML is unchanged, that events and signal updates work, that `dispose` works, that a mismatch changes nothing, and the fallback mount.
 - **Chromium** (`test/browser/browser.test.js`, via Playwright): Node serves the server-rendered page. Chromium loads it and hydrates it with the same module. The test tags each server node, checks the tags survive hydration, and then clicks and types for real.
+- **D3** (`test/frameworks/d3`, in the Framework integrations workflow): an unmodified D3 bar chart is rendered on the server and hydrated in Node and in Chromium. The tests check that the SVG nodes are kept, that click handlers get their data, that `d3.pointer` hover works, and that a keyed sort moves the server's elements.
 
 ```sh
 npm test               # Node
 npm run test:types     # TypeScript declarations
 npx playwright install chromium
 npm run test:browser   # real browser (set CHROME_PATH to use an installed Chrome)
+npm run test:frameworks           # D3, in Node
+npm run test:frameworks:browser   # D3, in Chromium
 npm run example        # counter example on http://localhost:3000
 ```
 
