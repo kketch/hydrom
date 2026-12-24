@@ -827,20 +827,25 @@ function buildPatches(samples) {
     }
   });
 
-  // Writing the value the server sent changes nothing: it is noted as written and
-  // skipped, so the browser makes no mutation record (a custom element still gets
-  // the write, as it is told about every one). Other writes go to the node.
+  // Writing a string the attribute already holds changes nothing: the write is
+  // skipped, so the browser makes no mutation record, and it is noted as written
+  // after the observer's records (pass.skipped), which keeps the order of writes.
+  // Anything else (other values, names that are not plain ASCII, elements with an
+  // attributeChangedCallback, which are told about every write) goes to the node.
+  const PLAIN_NAME = /^[A-Za-z][A-Za-z0-9_.-]*$/;
   const unchanged = (node, name, value) => {
-    if (pass === null || node.namespaceURI !== XHTML || isCustomElement(node) || !pass.claimed.has(node)) return false;
-    const current = node.getAttribute(name);
-    if (current === null || current !== String(value)) return false;
-    noteWrite(node, name, current);
+    if (typeof value !== 'string' || typeof node.attributeChangedCallback === 'function' ||
+        node.namespaceURI !== XHTML || !pass.claimed.has(node) || node.getAttribute(name) !== value) return false;
+    pass.skipped.push(node, name);
     return true;
   };
   if (useObserver) {
-    setter(element, 'className', original => function (value) { if (!unchanged(this, 'class', value)) original.call(this, value); });
+    setter(element, 'className', original => function (value) {
+      if (pass === null || !unchanged(this, 'class', value)) original.call(this, value);
+    });
     method(element, 'setAttribute', original => function (name, value) {
-      if (!(pass !== null && pass.html && unchanged(this, String(name).toLowerCase(), value))) original.call(this, name, value);
+      if (pass === null || !pass.html || arguments.length < 2 || typeof name !== 'string' || !PLAIN_NAME.test(name) ||
+          !unchanged(this, name.toLowerCase(), value)) return original.apply(this, arguments);
     });
   }
 
@@ -1015,6 +1020,7 @@ export function claimTree({ root, component, keepChildren, render }) {
     parkedComments: { nodes: [], next: 0 },
     listeners: [],
     writes: [],
+    skipped: [],
     firsts: [],
     textOriginals: new Map(),
     failed: null,
@@ -1047,6 +1053,7 @@ export function claimTree({ root, component, keepChildren, render }) {
     if (component && result !== root) fail('the component did not return the server root element');
     if (state.failed) throw new ClaimFailed(state.failed);
     collectObserverRecords();
+    for (let i = 0; i < state.skipped.length; i += 2) noteWrite(state.skipped[i], state.skipped[i + 1]);
     if (state.foreign) fail('the render changed server nodes it did not create');
     if (stateOf(root).parent) fail('the root element was inserted somewhere');
     verifyAll();
