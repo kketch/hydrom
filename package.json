@@ -58,7 +58,8 @@
     "test:frameworks:browser": "node --test --test-reporter=spec test/frameworks/d3/d3.browser.test.js test/frameworks/relative-time/relative-time.browser.test.js",
     "test:types": "tsc -p tsconfig.json",
     "test:all": "npm test && npm run test:types && npm run test:browser && npm run test:frameworks && npm run test:frameworks:browser",
-    "example": "node examples/counter/server.js"
+    "example": "node examples/counter/server.js",
+    "bench": "node bench/list.bench.js"
   },
   "peerDependencies": {
     "alien-signals": "^3.0.0",

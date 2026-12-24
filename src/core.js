@@ -108,60 +108,94 @@ function serialize(root, shadows) {
   return write(root);
 }
 
-// Read and validate the whole tree before touching anything. No DOM changes on mismatch.
-// details[open] is deliberately not compared: users can toggle it before hydration.
+// Attributes are compared as strings (getAttributeNames/getAttribute): reading
+// element.attributes would make the browser create an Attr node per attribute
+// and keep it for the element's lifetime. details[open] is not compared: users
+// can toggle it before hydration. Custom elements may add attributes to
+// themselves (role, title, aria-*), so only the ones the render set must match.
+// Returns null when equal, or [expected, found] descriptions.
+const ignoredAttribute = (node, name) => name === 'open' && node.localName === 'details';
+function compareAttributes(a, b) {
+  const names = a.getAttributeNames();
+  let count = 0;
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    if (ignoredAttribute(a, name)) continue;
+    count++;
+    const expected = a.getAttribute(name), found = b.getAttribute(name);
+    if (expected !== found) {
+      return [`${description(a)} ${name}="${expected}"`, found === null ? `no ${name} attribute` : `${name}="${found}"`];
+    }
+  }
+  if (a.localName.includes('-')) return null;
+  const others = b.getAttributeNames();
+  if (others.length === count) return null;
+  for (let i = 0; i < others.length; i++) {
+    const name = others[i];
+    if (!ignoredAttribute(b, name) && !a.hasAttribute(name)) {
+      return [`${description(a)} without ${name}`, `${name}="${b.getAttribute(name)}"`];
+    }
+  }
+  return null;
+}
+
+// Read and validate the whole tree before touching anything. No DOM changes on
+// mismatch. Returns the matched pairs as a flat list: draft, real, draft, real…
 function matchTree(expected, actual, shadows = new Map()) {
   const pairs = [];
-  const stack = [[expected, actual, '$']];
-  const attrs = node => Array.from(node.attributes)
-    .filter(attr => !(node.localName === 'details' && attr.name === 'open'))
-    .map(attr => [attr.namespaceURI || '', attr.name, attr.value])
-    .sort((x, y) => JSON.stringify(x).localeCompare(JSON.stringify(y)));
+  // Each entry: draft node, real node, parent entry index, child index or label.
+  const stack = [expected, actual, -1, '$'];
+  const entries = [];
+  const pathOf = entry => {
+    const parts = [];
+    for (let i = entry; i >= 0; i = entries[i + 2]) parts.unshift(entries[i + 3]);
+    return parts.join('/');
+  };
+  const fail = (entry, a, b) => { throw new HydrationMismatch(pathOf(entry), a, b); };
   while (stack.length) {
-    const [a, b, path] = stack.pop();
-    if (!a || !b || a.nodeType !== b.nodeType || a.nodeName !== b.nodeName ||
-        a.namespaceURI !== b.namespaceURI) {
-      throw new HydrationMismatch(path, description(a), description(b));
+    const label = stack.pop(), parent = stack.pop(), b = stack.pop(), a = stack.pop();
+    const entry = entries.length;
+    entries.push(a, b, parent, label);
+    if (!a || !b || a.nodeType !== b.nodeType || a.nodeName !== b.nodeName || a.namespaceURI !== b.namespaceURI) {
+      fail(entry, description(a), description(b));
     }
-    pairs.push([a, b]);
-    if (a.nodeType === 1) {
-      // Custom elements may add attributes to themselves (role, title, aria-*),
-      // on the server or when they upgrade: only the ones the render set must match.
-      const customElement = a.localName.includes('-');
-      const wanted = attrs(a);
-      const found = customElement
-        ? attrs(b).filter(([ns, name]) => wanted.some(([wantedNs, wantedName]) => wantedNs === ns && wantedName === name))
-        : attrs(b);
-      const left = JSON.stringify(wanted), right = JSON.stringify(found);
-      if (left !== right) throw new HydrationMismatch(path, description(a) + ' ' + left, description(b) + ' ' + right);
+    pairs.push(a, b);
+    const type = a.nodeType;
+    if (type === 1) {
+      const difference = compareAttributes(a, b);
+      if (difference) fail(entry, difference[0], difference[1]);
       // The browser builds shadow roots from <template shadowrootmode> while parsing.
       // A custom element's own shadow root (not attached by the render) belongs
       // to the element: it is not compared or taken over.
-      const own = shadows.get(a), existing = b.shadowRoot ?? null;
-      if (own || (existing && !customElement)) {
-        const at = path + '/shadow';
-        if (!own) throw new HydrationMismatch(at, 'no shadow root', `${existing.mode} shadow root`);
+      const own = shadows.size ? shadows.get(a) : undefined, existing = b.shadowRoot ?? null;
+      if (own || (existing && !a.localName.includes('-'))) {
+        const at = entries.length;
+        entries.push(a, b, entry, 'shadow');
+        if (!own) fail(at, 'no shadow root', `${existing.mode} shadow root`);
         if (own.init.mode === 'closed') {
-          throw new HydrationMismatch(at, 'a closed shadow root', 'nothing to attach to: closed shadow roots cannot be hydrated, use mode "open"');
+          fail(at, 'a closed shadow root', 'nothing to attach to: closed shadow roots cannot be hydrated, use mode "open"');
         }
-        if (!existing) throw new HydrationMismatch(at, 'open shadow root', 'no shadow root (was the HTML inserted with innerHTML, which ignores <template shadowrootmode>?)');
+        if (!existing) fail(at, 'open shadow root', 'no shadow root (was the HTML inserted with innerHTML, which ignores <template shadowrootmode>?)');
         if (!!own.init.delegatesFocus !== !!existing.delegatesFocus) {
-          throw new HydrationMismatch(at, `delegatesFocus ${!!own.init.delegatesFocus}`, `delegatesFocus ${!!existing.delegatesFocus}`);
+          fail(at, `delegatesFocus ${!!own.init.delegatesFocus}`, `delegatesFocus ${!!existing.delegatesFocus}`);
         }
-        stack.push([own.root, existing, at]);
+        stack.push(own.root, existing, entry, 'shadow');
       }
-    } else if ((a.nodeType === 3 || a.nodeType === 8) && a.nodeValue !== b.nodeValue) {
-      throw new HydrationMismatch(path, JSON.stringify(a.nodeValue), JSON.stringify(b.nodeValue));
+      // HTMLTemplateElement content lives in a separate fragment in the native DOM.
+      if (a.localName === 'template' && a.content && b.content) stack.push(a.content, b.content, entry, 'template-content');
+    } else if ((type === 3 || type === 8) && a.nodeValue !== b.nodeValue) {
+      fail(entry, JSON.stringify(a.nodeValue), JSON.stringify(b.nodeValue));
     }
-    // HTMLTemplateElement content lives in a separate fragment in the native DOM.
-    if (a.localName === 'template' && a.content && b.content) {
-      stack.push([a.content, b.content, path + '/template-content']);
+    // Children, walked through sibling links (no childNodes arrays). Pushed in
+    // order; the stack visits them last-first, which does not matter here.
+    let x = a.firstChild, y = b.firstChild, index = 0;
+    while (x && y) { stack.push(x, y, entry, index++); x = x.nextSibling; y = y.nextSibling; }
+    if (x || y) {
+      let left = index, right = index;
+      for (; x; x = x.nextSibling) left++;
+      for (; y; y = y.nextSibling) right++;
+      fail(entry, `${left} children`, `${right} children`);
     }
-    const ac = Array.from(a.childNodes || []), bc = Array.from(b.childNodes || []);
-    if (ac.length !== bc.length) {
-      throw new HydrationMismatch(path, `${ac.length} children`, `${bc.length} children`);
-    }
-    for (let i = ac.length - 1; i >= 0; i--) stack.push([ac[i], bc[i], `${path}/${i}`]);
   }
   return pairs;
 }
@@ -379,7 +413,8 @@ function createSession({ mode, document: nativeDocument, root: initialRoot }) {
     return proxy;
   }
 
-  const scopedQuery = (selector, all) => all
+  // Before a component returns its root there is nothing to search yet.
+  const scopedQuery = (selector, all) => !currentRoot ? (all ? [] : null) : all
     ? wrap(currentRoot.querySelectorAll(selector))
     : wrap(currentRoot.querySelector(selector));
 
@@ -406,6 +441,7 @@ function createSession({ mode, document: nativeDocument, root: initialRoot }) {
     querySelector: selector => scopedQuery(selector, false),
     querySelectorAll: selector => scopedQuery(selector, true),
     getElementById(id) {
+      if (!currentRoot) return null;
       id = String(id);
       if (currentRoot.id === id) return wrap(currentRoot);
       return wrap(Array.from(currentRoot.querySelectorAll('[id]')).find(el => el.id === id) ?? null);
@@ -429,7 +465,7 @@ function createSession({ mode, document: nativeDocument, root: initialRoot }) {
     return unwrap(node);
   }
 
-  const root = wrapNode(initialRoot);
+  const root = initialRoot ? wrapNode(initialRoot) : null;
   const context = Object.freeze({ document, root, onMount, native });
 
   function commit(realRoot, expectedRoot = initialRoot) {
@@ -437,18 +473,18 @@ function createSession({ mode, document: nativeDocument, root: initialRoot }) {
       const pairs = matchTree(expectedRoot, realRoot, shadows);
       // Every reference from the render, including ones captured inside handler
       // closures, now targets the existing DOM.
-      const realSlots = new WeakMap();
-      for (const [draft, real] of pairs) {
+      const rebound = [];
+      for (let i = 0; i < pairs.length; i += 2) {
+        const draft = pairs[i], real = pairs[i + 1];
         const slot = nodeSlots.get(draft);
         if (!slot) continue;
         if (slot.expandos) for (const key of slot.expandos) real[key] = draft[key];
         slot.node = real;
-        realSlots.set(real, slot);
+        rebound.push(draft, real, slot);
       }
-      for (const [draft, real] of pairs) {
-        const slot = realSlots.get(real);
-        if (slot) nodeSlots.set(real, slot);
-        if (draft !== real) nodeSlots.delete(draft);
+      for (let i = 0; i < rebound.length; i += 3) {
+        if (rebound[i] !== rebound[i + 1]) nodeSlots.delete(rebound[i]);
+        nodeSlots.set(rebound[i + 1], rebound[i + 2]);
       }
     }
     currentRoot = realRoot;
@@ -521,7 +557,7 @@ function executeRender(render, session, props, scope) {
 /** Render a component to HTML with an injected DOM document (server side). */
 export function renderToString(Component, { document, props, scope } = {}) {
   if (!document) throw new TypeError('renderToString needs a DOM document, e.g. from LinkeDOM (see hydrom/server)');
-  const session = createSession({ mode: 'ssr', document, root: document.createElement('div') });
+  const session = createSession({ mode: 'ssr', document, root: null });
   try { return session.serialize(executeComponent(Component, session, props, scope), document); }
   finally { session.dispose(); }
 }
@@ -530,7 +566,7 @@ export function renderToString(Component, { document, props, scope } = {}) {
 export function mount(target, Component, props, { scope, replace = false } = {}) {
   checkRoot(target);
   const document = target.ownerDocument;
-  const session = createSession({ mode: 'live', document, root: document.createElement('div') });
+  const session = createSession({ mode: 'live', document, root: null });
   let root;
   try {
     root = executeComponent(Component, session, props, scope);
@@ -550,7 +586,7 @@ export function hydrate(root, Component, props, { scope } = {}) {
   checkRoot(root);
   if (activeHydrations.has(root)) throw new Error('This element is already hydrated');
   const document = root.ownerDocument;
-  const session = createSession({ mode: 'hydrate', document, root: document.createElement('div') });
+  const session = createSession({ mode: 'hydrate', document, root: null });
   try {
     const expected = executeComponent(Component, session, props, scope);
     session.commit(root, expected);
