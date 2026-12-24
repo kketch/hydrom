@@ -1,0 +1,498 @@
+// SPDX-License-Identifier: MIT
+// hydrom — framework-free server rendering and hydration for plain DOM code.
+//
+// A component is an ordinary function that builds DOM with the standard API
+// (document.createElement, appendChild, addEventListener, …) and returns its root
+// element. The same function runs, unchanged, in three modes:
+//
+//   renderToString  on the server, against an injected DOM (e.g. LinkeDOM);
+//   mount           in the browser, creating new nodes;
+//   hydrate         in the browser, over HTML that the server already sent.
+//
+// Hydration replays the component into a detached draft, checks that the draft
+// matches the existing DOM exactly, then rebinds every node reference the
+// component holds (including ones captured in event-handler closures) to the
+// existing nodes. Real DOM nodes are never replaced, and nothing changes in the
+// page if the structure does not match.
+//
+// There is no global patching: components receive a scoped `document` facade.
+
+export const VERSION = '0.1.0';
+
+/** Thrown by hydrate() when the rendered structure differs from the existing DOM. */
+export class HydrationMismatch extends Error {
+  constructor(path, expected, actual) {
+    super(`Hydration mismatch at ${path}: expected ${expected}; found ${actual}`);
+    this.name = 'HydrationMismatch';
+    this.path = path;
+    this.expected = expected;
+    this.actual = actual;
+  }
+}
+
+const isNode = value => value !== null && typeof value === 'object' &&
+  typeof value.nodeType === 'number' && typeof value.nodeName === 'string';
+const isElement = value => isNode(value) && value.nodeType === 1;
+const isCollection = value => value !== null && typeof value === 'object' &&
+  typeof value.length === 'number' && typeof value.item === 'function' && !isNode(value);
+const captureOf = options => typeof options === 'boolean' ? options : !!options?.capture;
+const description = node => !node ? '(missing)' : node.nodeType === 1
+  ? `<${node.localName}${node.getAttribute('id') ? '#' + node.getAttribute('id') : ''}>`
+  : node.nodeName;
+
+// Read and validate the whole tree before touching anything. No DOM changes on mismatch.
+// details[open] is deliberately not compared: users can toggle it before hydration.
+function matchTree(expected, actual) {
+  const pairs = [];
+  const stack = [[expected, actual, '$']];
+  const attrs = node => Array.from(node.attributes)
+    .filter(attr => !(node.localName === 'details' && attr.name === 'open'))
+    .map(attr => [attr.namespaceURI || '', attr.name, attr.value])
+    .sort((x, y) => JSON.stringify(x).localeCompare(JSON.stringify(y)));
+  while (stack.length) {
+    const [a, b, path] = stack.pop();
+    if (!a || !b || a.nodeType !== b.nodeType || a.nodeName !== b.nodeName ||
+        a.namespaceURI !== b.namespaceURI) {
+      throw new HydrationMismatch(path, description(a), description(b));
+    }
+    pairs.push([a, b]);
+    if (a.nodeType === 1) {
+      const left = JSON.stringify(attrs(a)), right = JSON.stringify(attrs(b));
+      if (left !== right) throw new HydrationMismatch(path, description(a) + ' ' + left, description(b) + ' ' + right);
+    } else if ((a.nodeType === 3 || a.nodeType === 8) && a.nodeValue !== b.nodeValue) {
+      throw new HydrationMismatch(path, JSON.stringify(a.nodeValue), JSON.stringify(b.nodeValue));
+    }
+    // HTMLTemplateElement content lives in a separate fragment in the native DOM.
+    if (a.localName === 'template' && a.content && b.content) {
+      stack.push([a.content, b.content, path + '/template-content']);
+    }
+    const ac = Array.from(a.childNodes || []), bc = Array.from(b.childNodes || []);
+    if (ac.length !== bc.length) {
+      throw new HydrationMismatch(path, `${ac.length} children`, `${bc.length} children`);
+    }
+    for (let i = ac.length - 1; i >= 0; i--) stack.push([ac[i], bc[i], `${path}/${i}`]);
+  }
+  return pairs;
+}
+
+function createSession({ mode, document: nativeDocument, root: initialRoot }) {
+  let phase = 'render';
+  let currentRoot = initialRoot;
+  const nodeSlots = new WeakMap();
+  const facadeSlots = new WeakMap();
+  const valueFacades = new WeakMap();
+  const listeners = new Set();
+  const propertyListeners = new Set();
+  const mountCallbacks = [];
+  const cleanups = [];
+  let document;
+
+  const unwrap = value => facadeSlots.get(value)?.node ?? valueFacades.get(value)?.() ?? value;
+  const unwrapArgs = args => args.map(unwrap);
+
+  function wrapEvent(event) {
+    return new Proxy({}, {
+      get(_target, key) {
+        if (key === 'composedPath') return () => event.composedPath().map(wrap);
+        const value = Reflect.get(event, key, event);
+        return typeof value === 'function' ? value.bind(event) : wrap(value);
+      },
+      set(_target, key, value) { return Reflect.set(event, key, unwrap(value), event); },
+      getPrototypeOf() { return Object.getPrototypeOf(event); }
+    });
+  }
+
+  function attach(record) {
+    if (record.options?.signal?.aborted || record.removed) return;
+    const node = record.slot.node;
+    if (record.kind === 'property') {
+      node[record.type] = record.wrapped;
+      if (node[record.type] !== record.wrapped) throw new Error(`Unsupported event property ${record.type}`);
+    } else {
+      node.addEventListener(record.type, record.wrapped, record.options);
+    }
+    record.attached = node;
+  }
+
+  function remove(record) {
+    record.removed = true;
+    if (record.attached) {
+      if (record.kind === 'property') {
+        if (record.attached[record.type] === record.wrapped) record.attached[record.type] = null;
+      } else record.attached.removeEventListener(record.type, record.wrapped, captureOf(record.options));
+      record.attached = null;
+    }
+    record.options?.signal?.removeEventListener('abort', record.onAbort);
+    listeners.delete(record);
+    propertyListeners.delete(record);
+  }
+
+  function listener(slot, type, callback, options) {
+    if (callback == null || mode === 'ssr' || phase === 'disposed') return;
+    if (typeof callback !== 'function' && typeof callback !== 'object') return;
+    type = String(type);
+    // Snapshot dictionary options like the native EventTarget API.
+    const opts = typeof options === 'boolean' ? { capture: options } : {
+      capture: !!options?.capture, once: !!options?.once,
+      ...(options && 'passive' in Object(options) ? { passive: !!options.passive } : {}),
+      ...(options?.signal ? { signal: options.signal } : {})
+    };
+    if (opts.signal?.aborted) return;
+    for (const r of listeners) {
+      if (r.slot === slot && r.type === type && r.callback === callback && captureOf(r.options) === opts.capture) return;
+    }
+    const record = { slot, type, callback, options: opts, attached: null, removed: false };
+    record.wrapped = function (event) {
+      if (opts.once) remove(record);
+      const wrapped = wrapEvent(event);
+      return typeof callback === 'function' ? callback.call(slot.proxy, wrapped) : callback.handleEvent?.(wrapped);
+    };
+    record.onAbort = () => remove(record);
+    if (opts.signal) opts.signal.addEventListener('abort', record.onAbort, { once: true });
+    listeners.add(record);
+    if (phase === 'live') attach(record);
+  }
+
+  function removeListener(slot, type, callback, options) {
+    for (const record of listeners) {
+      if (record.slot === slot && record.type === String(type) && record.callback === callback &&
+          captureOf(record.options) === captureOf(options)) remove(record);
+    }
+  }
+
+  function setEventProperty(slot, type, callback) {
+    for (const record of propertyListeners) if (record.slot === slot && record.type === type) remove(record);
+    if (mode === 'ssr' || callback == null || typeof callback !== 'function' || phase === 'disposed') return true;
+    const record = { kind: 'property', slot, type, callback, attached: null };
+    record.wrapped = event => callback.call(slot.proxy, wrapEvent(event));
+    propertyListeners.add(record);
+    if (phase === 'live') attach(record);
+    return true;
+  }
+
+  // dataset, classList, style and live collections must follow the node when a
+  // reference captured during replay is rebound to its real browser element.
+  function valueFacade(getValue) {
+    const proxy = new Proxy({}, {
+      get(_target, key) {
+        const object = getValue();
+        if (key === Symbol.iterator && typeof object[Symbol.iterator] === 'function') {
+          return function* () { for (const item of object) yield wrap(item); };
+        }
+        if (key === 'forEach' && isCollection(object)) {
+          return (fn, self) => Array.from(object).forEach((item, index) => fn.call(self, wrap(item), index, proxy));
+        }
+        const value = Reflect.get(object, key, object);
+        return typeof value === 'function' ? (...args) => wrap(Reflect.apply(value, object, unwrapArgs(args))) : wrap(value);
+      },
+      set(_target, key, value) { const o = getValue(); return Reflect.set(o, key, unwrap(value), o); },
+      deleteProperty(_target, key) { return Reflect.deleteProperty(getValue(), key); },
+      has(_target, key) { return key in getValue(); },
+      ownKeys() { return Reflect.ownKeys(getValue()); },
+      getOwnPropertyDescriptor(_target, key) {
+        const descriptor = Reflect.getOwnPropertyDescriptor(getValue(), key);
+        return descriptor ? { configurable: true, enumerable: descriptor.enumerable, writable: true, value: wrap(getValue()[key]) } : undefined;
+      },
+      getPrototypeOf() { return Object.getPrototypeOf(getValue()); }
+    });
+    valueFacades.set(proxy, getValue);
+    return proxy;
+  }
+
+  function wrap(value) {
+    if (value === nativeDocument) return document;
+    if (isNode(value)) return wrapNode(value);
+    // querySelectorAll is a static list, but its wrapped nodes can still be rebound.
+    if (isCollection(value)) {
+      const items = Array.from(value, wrap);
+      Object.defineProperty(items, 'item', { value: index => items[index] ?? null });
+      if (typeof value.namedItem === 'function') Object.defineProperty(items, 'namedItem', {
+        value: name => items.find(node => node.id === name || node.getAttribute?.('name') === name) ?? null
+      });
+      return items;
+    }
+    if (Array.isArray(value)) return value.map(wrap);
+    return value;
+  }
+
+  // Reflect explicit initial form assignments into attributes so the server HTML
+  // carries that state. Never copy a user's live form values during hydration.
+  function reflectInitialFormValue(node, key, value) {
+    if (phase !== 'render' || !isElement(node)) return;
+    if (key === 'checked' && node.localName === 'input') node.toggleAttribute('checked', !!value);
+    if (key === 'selected' && node.localName === 'option') node.toggleAttribute('selected', !!value);
+    if (key === 'value' && node.localName === 'input' && !['password', 'file'].includes(String(node.type).toLowerCase())) node.setAttribute('value', String(value));
+    if (key === 'value' && node.localName === 'textarea') node.textContent = String(value);
+    if (key === 'value' && node.localName === 'select') {
+      for (const option of Array.from(node.options || node.querySelectorAll('option'))) {
+        option.toggleAttribute('selected', !!option.selected);
+      }
+    }
+  }
+
+  function wrapNode(node) {
+    const existing = nodeSlots.get(node);
+    if (existing) return existing.proxy;
+    const slot = { node, proxy: null, subobjects: new Map() };
+    const proxy = new Proxy({}, {
+      get(_target, key) {
+        const actual = slot.node;
+        if (key === 'ownerDocument') return document;
+        if (key === 'addEventListener') return (...args) => listener(slot, ...args);
+        if (key === 'removeEventListener') return (...args) => removeListener(slot, ...args);
+        if (typeof key === 'string' && key.startsWith('on')) {
+          for (const r of propertyListeners) if (r.slot === slot && r.type === key) return r.callback;
+        }
+        const value = Reflect.get(actual, key, actual);
+        if (['dataset', 'classList', 'style', 'children', 'childNodes', 'attributes', 'options', 'selectedOptions'].includes(key) && value && typeof value === 'object') {
+          if (!slot.subobjects.has(key)) slot.subobjects.set(key, valueFacade(() => slot.node[key]));
+          return slot.subobjects.get(key);
+        }
+        if (typeof value === 'function') {
+          // Resolve the target again at call time, including for captured methods.
+          return (...args) => wrap(Reflect.apply(slot.node[key], slot.node, unwrapArgs(args)));
+        }
+        return wrap(value);
+      },
+      set(_target, key, value) {
+        if (typeof key === 'string' && key.startsWith('on')) return setEventProperty(slot, key, value);
+        const result = Reflect.set(slot.node, key, unwrap(value), slot.node);
+        if (result) reflectInitialFormValue(slot.node, key, value);
+        return result;
+      },
+      deleteProperty(_target, key) { return Reflect.deleteProperty(slot.node, key); },
+      has(_target, key) { return key in slot.node; },
+      getPrototypeOf() { return Object.getPrototypeOf(slot.node); }
+    });
+    slot.proxy = proxy;
+    nodeSlots.set(node, slot);
+    facadeSlots.set(proxy, slot);
+    return proxy;
+  }
+
+  const scopedQuery = (selector, all) => all
+    ? wrap(currentRoot.querySelectorAll(selector))
+    : wrap(currentRoot.querySelector(selector));
+
+  // A deliberately small, scoped document API. Layout, media queries, window and
+  // DOM outside the component belong in onMount.
+  document = Object.freeze({
+    createElement: (...args) => wrap(nativeDocument.createElement(...args)),
+    createElementNS: (...args) => wrap(nativeDocument.createElementNS(...args)),
+    createTextNode: (...args) => wrap(nativeDocument.createTextNode(...args)),
+    createComment: (...args) => wrap(nativeDocument.createComment(...args)),
+    createDocumentFragment: () => wrap(nativeDocument.createDocumentFragment()),
+    importNode: (...args) => wrap(nativeDocument.importNode(...unwrapArgs(args))),
+    querySelector: selector => scopedQuery(selector, false),
+    querySelectorAll: selector => scopedQuery(selector, true),
+    getElementById(id) {
+      id = String(id);
+      if (currentRoot.id === id) return wrap(currentRoot);
+      return wrap(Array.from(currentRoot.querySelectorAll('[id]')).find(el => el.id === id) ?? null);
+    }
+  });
+
+  function runMountCallback(callback) {
+    const cleanup = callback({ document: nativeDocument, root: currentRoot, window: nativeDocument.defaultView });
+    if (typeof cleanup === 'function') cleanups.push(cleanup);
+  }
+
+  function onMount(callback) {
+    if (typeof callback !== 'function') throw new TypeError('onMount expects a function');
+    if (mode !== 'ssr' && phase === 'render') mountCallbacks.push(callback);
+    else if (mode !== 'ssr' && phase === 'live') runMountCallback(callback);
+  }
+
+  // Escape hatch for native APIs after commit, never for rendering.
+  function native(node) {
+    if (phase !== 'live') throw new Error('native() is available only after mounting');
+    return unwrap(node);
+  }
+
+  const root = wrapNode(initialRoot);
+  const context = Object.freeze({ document, root, onMount, native });
+
+  function commit(realRoot, expectedRoot = initialRoot) {
+    if (mode === 'hydrate') {
+      const pairs = matchTree(expectedRoot, realRoot);
+      // Every reference from the render, including ones captured inside handler
+      // closures, now targets the existing DOM.
+      const realSlots = new WeakMap();
+      for (const [draft, real] of pairs) {
+        const slot = nodeSlots.get(draft);
+        if (slot) { slot.node = real; realSlots.set(real, slot); }
+      }
+      for (const [draft, real] of pairs) {
+        const slot = realSlots.get(real);
+        if (slot) nodeSlots.set(real, slot);
+        if (draft !== real) nodeSlots.delete(draft);
+      }
+    }
+    currentRoot = realRoot;
+    phase = 'live';
+    for (const record of [...listeners, ...propertyListeners]) attach(record);
+    for (const callback of mountCallbacks.splice(0)) runMountCallback(callback);
+  }
+
+  function dispose() {
+    if (phase === 'disposed') return;
+    phase = 'disposed';
+    const errors = [];
+    for (const record of [...listeners, ...propertyListeners]) {
+      try { remove(record); } catch (error) { errors.push(error); }
+    }
+    for (const cleanup of cleanups.splice(0).reverse()) {
+      try { cleanup(); } catch (error) { errors.push(error); }
+    }
+    mountCallbacks.length = 0;
+    if (errors.length) throw new AggregateError(errors, 'hydrom: disposal failed');
+  }
+
+  return { context, commit, dispose, unwrap, addCleanup: fn => cleanups.push(fn) };
+}
+
+// Run `construct` inside an optional reactive scope (e.g. alien-signals effectScope)
+// whose stop function is called when the session is disposed.
+function inScope(session, scope, construct) {
+  let failure;
+  const guarded = () => { try { construct(); } catch (error) { failure = { error }; } };
+  if (scope) {
+    const stop = scope(guarded);
+    if (typeof stop === 'function') session.addCleanup(stop);
+  } else guarded();
+  if (failure) throw failure.error;
+}
+
+function checkRoot(root) {
+  if (!isElement(root) || !root.ownerDocument) throw new TypeError('Expected an Element with an ownerDocument');
+}
+
+function cleanupOnError(session, error) {
+  try { session.dispose(); } catch (_) { /* keep the original error */ }
+  throw error;
+}
+
+function executeComponent(Component, session, props, scope) {
+  if (typeof Component !== 'function') throw new TypeError('Expected a component function');
+  const { document, onMount, native } = session.context;
+  let result;
+  inScope(session, scope, () => { result = Component(document, props, { onMount, native }); });
+  if (result && typeof result.then === 'function') throw new TypeError('Components must render synchronously; load data before rendering');
+  const root = session.unwrap(result);
+  checkRoot(root);
+  if (root.parentNode) throw new TypeError('A component must return an unattached root element');
+  return root;
+}
+
+function executeRender(render, session, props, scope) {
+  if (typeof render !== 'function') throw new TypeError('Expected a render function');
+  let result;
+  inScope(session, scope, () => { result = render(session.context, props); });
+  if (result && typeof result.then === 'function') throw new TypeError('Render must be synchronous; load data before rendering');
+  return result;
+}
+
+// ── Component API ─────────────────────────────────────────────────────────────
+// Component(document, props, { onMount, native }) → unattached root Element
+
+/** Render a component to HTML with an injected DOM document (server side). */
+export function renderToString(Component, { document, props, scope } = {}) {
+  if (!document) throw new TypeError('renderToString needs a DOM document, e.g. from LinkeDOM (see hydrom/server)');
+  const session = createSession({ mode: 'ssr', document, root: document.createElement('div') });
+  try { return executeComponent(Component, session, props, scope).outerHTML; }
+  finally { session.dispose(); }
+}
+
+/** Create a component in the browser and append it to `target` (or replace `target`). */
+export function mount(target, Component, props, { scope, replace = false } = {}) {
+  checkRoot(target);
+  const document = target.ownerDocument;
+  const session = createSession({ mode: 'live', document, root: document.createElement('div') });
+  let root;
+  try {
+    root = executeComponent(Component, session, props, scope);
+    if (replace) target.replaceWith(root); else target.appendChild(root);
+    session.commit(root);
+    return { root, dispose: session.dispose };
+  } catch (error) {
+    if (root?.parentNode) root.remove();
+    return cleanupOnError(session, error);
+  }
+}
+
+const activeHydrations = new WeakMap();
+
+/** Attach a component to server-rendered HTML whose root element is `root`. */
+export function hydrate(root, Component, props, { scope } = {}) {
+  checkRoot(root);
+  if (activeHydrations.has(root)) throw new Error('This element is already hydrated');
+  const document = root.ownerDocument;
+  const session = createSession({ mode: 'hydrate', document, root: document.createElement('div') });
+  try {
+    const expected = executeComponent(Component, session, props, scope);
+    session.commit(root, expected);
+    const handle = { root, dispose() { activeHydrations.delete(root); session.dispose(); } };
+    activeHydrations.set(root, handle);
+    return handle;
+  } catch (error) { return cleanupOnError(session, error); }
+}
+
+/**
+ * Hydrate when the server HTML matches; otherwise replace it with a fresh mount.
+ * Errors other than HydrationMismatch are rethrown.
+ */
+export function hydrateOrMount(root, Component, props, { scope, onMismatch } = {}) {
+  try {
+    const handle = hydrate(root, Component, props, { scope });
+    return { ...handle, mode: 'hydrated', mismatch: null };
+  } catch (error) {
+    if (!(error instanceof HydrationMismatch)) throw error;
+    onMismatch?.(error);
+    const handle = mount(root, Component, props, { scope, replace: true });
+    return { ...handle, mode: 'mounted', mismatch: error };
+  }
+}
+
+// ── Root-render API ───────────────────────────────────────────────────────────
+// render({ document, root, onMount, native }, props) fills a root you provide.
+
+/** Render into `root` (default: a new <div>) with an injected document; returns root.outerHTML. */
+export function renderRootToString(render, { document, root, props, scope } = {}) {
+  if (!document) throw new TypeError('renderRootToString needs a DOM document');
+  root ??= document.createElement('div');
+  checkRoot(root);
+  if (root.ownerDocument !== document) throw new TypeError('The root belongs to another document');
+  const session = createSession({ mode: 'ssr', document, root });
+  try { executeRender(render, session, props, scope); return root.outerHTML; }
+  finally { session.dispose(); }
+}
+
+/** Render live into an element you own. */
+export function mountRoot(root, render, props, { scope } = {}) {
+  checkRoot(root);
+  const session = createSession({ mode: 'live', document: root.ownerDocument, root });
+  try {
+    const result = executeRender(render, session, props, scope);
+    session.commit(root);
+    return { root, result, dispose: session.dispose };
+  } catch (error) { return cleanupOnError(session, error); }
+}
+
+/**
+ * Hydrate server HTML inside `root`. The render replays into an empty shallow copy
+ * of `root` (or a copy of `template`, if the render depends on initial content).
+ */
+export function hydrateRoot(root, render, props, { template, scope } = {}) {
+  checkRoot(root);
+  if (template) {
+    checkRoot(template);
+    if (template.ownerDocument !== root.ownerDocument) throw new TypeError('The template belongs to another document');
+  }
+  const draft = template ? template.cloneNode(true) : root.cloneNode(false);
+  const session = createSession({ mode: 'hydrate', document: root.ownerDocument, root: draft });
+  try {
+    const result = executeRender(render, session, props, scope);
+    session.commit(root);
+    return { root, result, dispose: session.dispose };
+  } catch (error) { return cleanupOnError(session, error); }
+}

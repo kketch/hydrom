@@ -1,0 +1,13 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2022", "DOM"],
+    "types": [],
+    "skipLibCheck": false
+  },
+  "files": ["types/index.d.ts", "types/signals.d.ts", "types/server.d.ts", "test/types/usage.ts"]
+}

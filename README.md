@@ -1,0 +1,127 @@
+# hydrom
+
+[![CI](https://github.com/kketch/hydrom/actions/workflows/ci.yml/badge.svg)](https://github.com/kketch/hydrom/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/hydrom.svg)](https://www.npmjs.com/package/hydrom)
+
+Server-render plain DOM code and hydrate it in the browser. No framework, no JSX, no compiler, no virtual DOM.
+
+You write a component once with the normal DOM API (`createElement`, `append`, `addEventListener`…). hydrom runs it on the server to produce HTML. In the browser it runs the same function again and attaches it to the existing HTML: it keeps the server's nodes, and connects your listeners and references to them.
+
+```js
+// counter.js — used on the server and in the browser
+import { signal, effect } from 'hydrom/signals';
+
+export function Counter(document, { start = 0 }) {
+  const count = signal(start);
+  const root = document.createElement('div');
+  const output = document.createElement('output');
+  const button = document.createElement('button');
+  button.textContent = '+1';
+  effect(() => { output.textContent = String(count()); });
+  button.addEventListener('click', () => count(count() + 1));
+  root.append(output, button);
+  return root;
+}
+```
+
+```js
+// server
+import { renderToHTML } from 'hydrom/server';
+import { effectScope } from 'hydrom/signals';
+import { Counter } from './counter.js';
+
+const html = renderToHTML(Counter, { props: { start: 5 }, scope: effectScope });
+// <div><output>5</output><button>+1</button></div>
+```
+
+```js
+// browser
+import { hydrate } from 'hydrom/signals';
+import { Counter } from './counter.js';
+
+const { dispose } = hydrate(document.querySelector('#app > div'), Counter, { start: 5 });
+```
+
+After `hydrate`, `output` and `button` inside the component's code are the server's elements. Clicking the button updates the `<output>` that was already on the page.
+
+## Install
+
+```sh
+npm install hydrom
+npm install linkedom        # server rendering in Node, Deno, Bun or Workers
+npm install alien-signals   # only if you use hydrom/signals
+```
+
+Both are optional peer dependencies. The core (`hydrom`) has no dependencies and accepts any DOM document.
+
+## How it works
+
+1. **Components are plain functions** `(document, props, { onMount, native }) => Element`. They return one root element that is not yet attached to a page.
+2. **The `document` they get is a scoped facade.** Nothing global is patched. It creates nodes, and its `querySelector`, `querySelectorAll` and `getElementById` only search inside the component.
+3. **On the server** (`renderToString`), the component builds real nodes in the document you pass, for example a LinkeDOM document. Listeners are recorded but never attached. Initial form state (`value`, `checked`, `selected`) is written into attributes, so it appears in the HTML.
+4. **In the browser** (`hydrate`), the component runs again into a detached draft. hydrom compares the draft with the server DOM: node types, names, namespaces, attributes, text, comments, `<template>` content and the number of children. If anything differs, it throws a `HydrationMismatch` **before changing anything**. If they match, every node your code holds, including ones captured in closures and the `dataset`, `classList` and `style` objects, is rebound to the matching server node. Then listeners are attached and `onMount` callbacks run.
+5. **`dispose()`** removes the listeners, runs the cleanups returned by `onMount` and stops the effect scope.
+
+## API
+
+### `hydrom`
+
+| Function | What it does |
+| --- | --- |
+| `renderToString(Component, { document, props?, scope? })` | Renders to an HTML string with the document you inject. |
+| `mount(target, Component, props?, { replace?, scope? })` | Renders in the browser and appends to `target` (or replaces it). Returns `{ root, dispose }`. |
+| `hydrate(root, Component, props?, { scope? })` | Attaches to server HTML whose root element is `root`. Returns `{ root, dispose }`. Throws `HydrationMismatch`. |
+| `hydrateOrMount(root, Component, props?, { onMismatch?, scope? })` | Hydrates, or replaces `root` with a fresh mount on mismatch. Returns `{ root, dispose, mode, mismatch }`. |
+| `renderRootToString(render, { document, root?, props?, scope? })` | Like `renderToString`, for a `render({ document, root, onMount, native }, props)` that fills a root you provide. |
+| `mountRoot(root, render, props?)` / `hydrateRoot(root, render, props?, { template? })` | Live and hydrating versions of the above. Return `{ root, result, dispose }`. |
+| `HydrationMismatch` | Error with `path` (child indexes from the root, such as `$/0/2`), `expected` and `actual`. |
+
+**Component tools**
+
+- `onMount(callback)` runs `callback({ document, root, window })` in the browser after mount or hydration. It never runs on the server. Return a function to clean up on `dispose()`.
+- `native(node)` returns the real DOM node behind a component node. Use it for APIs that need the real object (`IntersectionObserver`, `canvas.getContext`…). It is only available once mounted.
+
+`scope` is an optional `(run) => stop` function, such as alien-signals' `effectScope`. Each render runs inside it, and `dispose()` calls `stop`.
+
+### `hydrom/signals`
+
+The same functions with `scope` already set to alien-signals' `effectScope`. Also exports `signal`, `computed`, `effect`, `effectScope` and `trigger`. Effects created while rendering run once on the server, so their output is in the HTML. They keep running after hydration and stop on `dispose()`. The `effect` export treats only a returned function as cleanup, so `effect(() => el.textContent = text())` is safe.
+
+### `hydrom/server`
+
+- `createDocument(html?)` returns a new LinkeDOM document.
+- `renderToHTML(Component, { props?, document?, scope? })` renders with a fresh document per call.
+
+On Cloudflare Workers, use `import { parseHTML } from 'linkedom/worker'` and pass its `document` to `renderToString`.
+
+## Rules for hydratable components
+
+The server and the browser must produce the same structure.
+
+- **Render synchronously.** Load data first and pass it in `props`. An `async` component is rejected.
+- **Be deterministic.** Don't use `Date.now()`, `Math.random()`, the locale or the window size in the markup, unless they come from `props`.
+- **Keep browser-only work in `onMount`**: measuring, `localStorage`, timers, observers, focus, global listeners.
+- **Don't put two text nodes next to each other.** An HTML parser merges them into one, so the browser sees one node where the component makes two. Build the string first (`el.textContent = a + b`), or put a comment or element between them.
+- **Avoid empty text nodes**, and whitespace-only text that the HTML will lose. A parser doesn't create an empty text node.
+- **Serialize the props** you rendered with (for example in a `<script type="application/json">`) and pass the same values to `hydrate`.
+
+`<details open>` is ignored when comparing, because people can open a `<details>` before the script runs. Live form values typed before hydration are kept.
+
+## Tests
+
+`npm test` and the GitHub Actions workflow run the same component through both sides:
+
+- **Node** (`test/ssr-hydration.test.js`): `renderToHTML` produces HTML on a server LinkeDOM document. The HTML is parsed into a separate document and hydrated with the same component. The tests check that every node is the server's own node, that the HTML is unchanged, that events and signal updates work, that `dispose` works, that a mismatch changes nothing, and the fallback mount.
+- **Chromium** (`test/browser/browser.test.js`, via Playwright): Node serves the server-rendered page. Chromium loads it and hydrates it with the same module. The test tags each server node, checks the tags survive hydration, and then clicks and types for real.
+
+```sh
+npm test               # Node
+npm run test:types     # TypeScript declarations
+npx playwright install chromium
+npm run test:browser   # real browser (set CHROME_PATH to use an installed Chrome)
+npm run example        # counter example on http://localhost:3000
+```
+
+## License
+
+MIT
