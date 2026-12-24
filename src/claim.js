@@ -117,6 +117,7 @@ function appendInOrder(parent, parentState, value) {
     if (value === '') { parentState.count++; return true; }
     if (real && real.nodeType === TEXT && real.data === value && !isClaimed(real)) {
       pass.texts.add(real);
+      if (pass.cursor === real) pass.cursor = successor(real);
       parentState.at = real.nextSibling;
       parentState.count++;
       return true;
@@ -132,6 +133,17 @@ function appendInOrder(parent, parentState, value) {
 // Inserts a node, a claimed fragment's children, or a text string at `index`
 // (default: the end). Returns the index after the insertion.
 function insertInto(parent, value, index, parentState = stateOf(parent)) {
+  // Common case: appending the next server child of a parent still in page order.
+  if (index === undefined && parentState.sync && value !== null && typeof value === 'object') {
+    const state = pass.claimed.get(value);
+    if (state !== undefined && state.parent === null && state.sync &&
+        (parentState.at === undefined ? parent.firstChild : parentState.at) === value) {
+      state.parent = parent;
+      parentState.at = value.nextSibling;
+      parentState.count++;
+      return undefined;
+    }
+  }
   if (value === null || typeof value !== 'object') value = String(value);
   else {
     const state = stateOf(value);
@@ -369,10 +381,10 @@ function collectObserverRecords() {
 const localNameOf = name => { const colon = name.indexOf(':'); return colon < 0 ? name : name.slice(colon + 1); };
 
 function verifyAttributes(element, state) {
-  if (isCustomElement(element)) return;
   const written = state.written;
+  if (!written && !element.hasAttributes()) return;
+  if (isCustomElement(element)) return;
   if (!written) {
-    if (!element.hasAttributes()) return;
     for (const name of element.getAttributeNames()) {
       if (!ignoredAttribute(element, name)) fail(`<${element.localName}> has a ${name} attribute that the render did not set`);
     }
@@ -570,7 +582,15 @@ function buildPatches(samples) {
   method(document, 'createElement', original => function (name, options) {
     if (pass === null || this !== pass.document) return original.call(this, name, options);
     const local = String(name);
-    return pass.html ? takeElement(XHTML, local.toLowerCase()) : takeElement(this.documentElement?.namespaceURI ?? null, local);
+    if (!pass.html) return takeElement(this.documentElement?.namespaceURI ?? null, local);
+    const lower = local.toLowerCase();
+    // Common case: the cursor is on it, and no node was set aside.
+    const node = pass.cursor;
+    if (node !== null && node.localName === lower && pass.parkedElements.size === 0 && node.namespaceURI === XHTML && !pass.claimed.has(node)) {
+      pass.cursor = successor(node);
+      return claim(node);
+    }
+    return takeElement(XHTML, lower);
   });
   method(document, 'createElementNS', original => function (namespace, name, options) {
     if (pass === null || this !== pass.document) return original.call(this, namespace, name, options);
@@ -806,6 +826,23 @@ function buildPatches(samples) {
       if (option.hasAttribute('selected') !== (option.value === String(value))) fail('<select> value differs from the server');
     }
   });
+
+  // Writing the value the server sent changes nothing: it is noted as written and
+  // skipped, so the browser makes no mutation record (a custom element still gets
+  // the write, as it is told about every one). Other writes go to the node.
+  const unchanged = (node, name, value) => {
+    if (pass === null || node.namespaceURI !== XHTML || isCustomElement(node) || !pass.claimed.has(node)) return false;
+    const current = node.getAttribute(name);
+    if (current === null || current !== String(value)) return false;
+    noteWrite(node, name, current);
+    return true;
+  };
+  if (useObserver) {
+    setter(element, 'className', original => function (value) { if (!unchanged(this, 'class', value)) original.call(this, value); });
+    method(element, 'setAttribute', original => function (name, value) {
+      if (!(pass !== null && pass.html && unchanged(this, String(name).toLowerCase(), value))) original.call(this, name, value);
+    });
+  }
 
   // Where a MutationObserver cannot report writes synchronously (LinkeDOM), the
   // attribute methods themselves record them.

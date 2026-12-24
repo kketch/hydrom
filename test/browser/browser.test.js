@@ -131,3 +131,77 @@ test('in the browser, a value typed before hydration is kept', async () => {
     await close();
   }
 });
+
+// Attribute writes of the value the server sent are skipped (no mutation record),
+// but still count as written, and later writes are still checked and undone.
+test('in the browser, attribute writes are checked whether or not they match the server', async () => {
+  routes.set('/attributes', () => `<!doctype html><meta charset="utf-8"><body>
+<div id="host"></div>
+<script type="module">
+  import { hydrate } from '/src/index.js';
+  const host = document.getElementById('host');
+  const server = '<p class="a" title="t"><b id="x">hi</b></p>';
+  const component = steps => document => {
+    const p = document.createElement('p');
+    const b = document.createElement('b');
+    b.textContent = 'hi';
+    steps(p, b);
+    p.append(b);
+    return p;
+  };
+  const run = steps => {
+    host.innerHTML = server;
+    const root = host.firstChild;
+    try {
+      const handle = hydrate(root, component(steps), undefined, { strategy: 'incremental' });
+      const result = { ok: handle.root === root, html: host.innerHTML };
+      handle.dispose();
+      return result;
+    } catch (error) { return { error: error.message, html: host.innerHTML }; }
+  };
+  window.cases = {
+    same: () => run((p, b) => { p.className = 'a'; p.setAttribute('title', 't'); b.setAttribute('ID', 'x'); }),
+    sameThenDifferent: () => run((p, b) => { p.className = 'a'; p.setAttribute('title', 't'); b.id = 'x'; p.className = 'z'; }),
+    different: () => run((p, b) => { p.className = 'z'; p.setAttribute('title', 't'); b.id = 'x'; }),
+    sameThenRemoved: () => run((p, b) => { p.className = 'a'; p.setAttribute('title', 't'); b.id = 'x'; p.removeAttribute('title'); }),
+    notWritten: () => run((p, b) => { p.className = 'a'; b.id = 'x'; })
+  };
+  window.ready = true;
+</script>`);
+  const { tab, errors, close } = await open('/attributes');
+  try {
+    const server = '<p class="a" title="t"><b id="x">hi</b></p>';
+    const results = await tab.evaluate(() => Object.fromEntries(Object.entries(window.cases).map(([name, run]) => [name, run()])));
+    assert.deepEqual(results.same, { ok: true, html: server });
+    assert.match(results.sameThenDifferent.error, /class: the server sent "a", the render wrote "z"/);
+    assert.match(results.different.error, /class: the server sent "a", the render wrote "z"/);
+    assert.match(results.sameThenRemoved.error, /title: the server sent "t", the render wrote nothing/);
+    assert.match(results.notWritten.error, /has a title attribute that the render did not set/);
+    // Every failed pass put the server's attributes back.
+    for (const name of ['sameThenDifferent', 'different', 'sameThenRemoved', 'notWritten']) assert.equal(results[name].html, server, name);
+    assert.deepEqual(errors, []);
+  } finally { await close(); }
+});
+
+test('in the browser, a custom element is told about every attribute write during hydration', async () => {
+  routes.set('/custom-attribute', () => `<!doctype html><meta charset="utf-8"><body>
+<div id="host"><x-watch class="a"></x-watch></div>
+<script type="module">
+  import { hydrate } from '/src/index.js';
+  const seen = [];
+  customElements.define('x-watch', class extends HTMLElement {
+    static observedAttributes = ['class'];
+    attributeChangedCallback(name, old, value) { seen.push(name + ':' + old + '>' + value); }
+  });
+  seen.length = 0;  // the upgrade reports the server attribute
+  const root = document.getElementById('host').firstChild;
+  const handle = hydrate(root, document => { const el = document.createElement('x-watch'); el.className = 'a'; return el; }, undefined, { strategy: 'incremental' });
+  window.result = { same: handle.root === root, seen };
+  window.ready = true;
+</script>`);
+  const { tab, errors, close } = await open('/custom-attribute');
+  try {
+    assert.deepEqual(await tab.evaluate(() => window.result), { same: true, seen: ['class:a>a'] });
+    assert.deepEqual(errors, []);
+  } finally { await close(); }
+});
