@@ -22,7 +22,7 @@ jobs:
       matrix:
         framework:
           - { id: d3, name: D3 }
-          - { id: web-components, name: Web Components (shadow DOM) }
+          - { id: relative-time, name: "GitHub relative-time element (shadow DOM)" }
         node: [18, 24]
     steps:
       - uses: actions/checkout@v6
@@ -43,7 +43,7 @@ jobs:
       matrix:
         framework:
           - { id: d3, name: D3 }
-          - { id: web-components, name: Web Components (shadow DOM) }
+          - { id: relative-time, name: "GitHub relative-time element (shadow DOM)" }
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6

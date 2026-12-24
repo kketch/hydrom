@@ -3,7 +3,8 @@
 ## Unreleased
 
 - Shadow DOM: server rendering writes shadow roots as Declarative Shadow DOM (`<template shadowrootmode>`), and hydration compares and takes over open shadow roots along with the light DOM. Closed roots render on the server, and hydrating one reports a clear mismatch.
-- Web Components integration tests (custom elements with shadow DOM) in Node and Chromium.
+- Custom elements that render themselves: the rendered tree is connected to the document while it is serialized, so `connectedCallback` runs as on a page, and their own open shadow roots are written too. Hydration leaves a custom element's own shadow root, and attributes it set on itself, to the element.
+- Integration tests with GitHub's `<relative-time>` custom element in Node and Chromium.
 
 ## 0.1.0 — 2026-12-24
 

@@ -49,6 +49,32 @@ const SHADOW_FLAGS = [['delegatesFocus', 'shadowrootdelegatesfocus'], ['clonable
 const escapeText = value => String(value).replace(/&/g, '&amp;').replace(/\u00a0/g, '&nbsp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const escapeAttribute = value => String(value).replace(/&/g, '&amp;').replace(/\u00a0/g, '&nbsp;').replace(/"/g, '&quot;');
 
+// A custom element's own shadow root (attached by its constructor, not through
+// a component node) is written too, when it is open.
+function ownShadowRoots(root, shadows) {
+  const found = new Map(shadows);
+  const visit = node => {
+    if (node.nodeType === 1 && node.shadowRoot && !found.has(node)) {
+      const shadowRoot = node.shadowRoot;
+      found.set(node, { root: shadowRoot, init: { mode: 'open', delegatesFocus: shadowRoot.delegatesFocus === true, clonable: shadowRoot.clonable === true, serializable: shadowRoot.serializable === true } });
+    }
+    const shadow = node.nodeType === 1 ? found.get(node)?.root : null;
+    if (shadow) for (const child of shadow.childNodes) visit(child);
+    for (const child of node.childNodes) visit(child);
+  };
+  visit(root);
+  return found;
+}
+
+// Custom elements usually render when connected, so the tree is connected to
+// the document while it is serialized, as it would be on a page.
+function serializeConnected(root, document, shadows) {
+  const attach = !root.isConnected && document.body && typeof document.body.append === 'function';
+  if (attach) document.body.append(root);
+  try { return serialize(root, ownShadowRoots(root, shadows)); }
+  finally { if (attach) root.remove(); }
+}
+
 function serialize(root, shadows) {
   if (!shadows.size) return root.outerHTML;
   const hostOf = new Map();
@@ -99,11 +125,20 @@ function matchTree(expected, actual, shadows = new Map()) {
     }
     pairs.push([a, b]);
     if (a.nodeType === 1) {
-      const left = JSON.stringify(attrs(a)), right = JSON.stringify(attrs(b));
+      // Custom elements may add attributes to themselves (role, title, aria-*),
+      // on the server or when they upgrade: only the ones the render set must match.
+      const customElement = a.localName.includes('-');
+      const wanted = attrs(a);
+      const found = customElement
+        ? attrs(b).filter(([ns, name]) => wanted.some(([wantedNs, wantedName]) => wantedNs === ns && wantedName === name))
+        : attrs(b);
+      const left = JSON.stringify(wanted), right = JSON.stringify(found);
       if (left !== right) throw new HydrationMismatch(path, description(a) + ' ' + left, description(b) + ' ' + right);
       // The browser builds shadow roots from <template shadowrootmode> while parsing.
+      // A custom element's own shadow root (not attached by the render) belongs
+      // to the element: it is not compared or taken over.
       const own = shadows.get(a), existing = b.shadowRoot ?? null;
-      if (own || existing) {
+      if (own || (existing && !customElement)) {
         const at = path + '/shadow';
         if (!own) throw new HydrationMismatch(at, 'no shadow root', `${existing.mode} shadow root`);
         if (own.init.mode === 'closed') {
@@ -436,7 +471,7 @@ function createSession({ mode, document: nativeDocument, root: initialRoot }) {
     if (errors.length) throw new AggregateError(errors, 'hydrom: disposal failed');
   }
 
-  return { context, commit, dispose, unwrap, addCleanup: fn => cleanups.push(fn), serialize: node => serialize(node, shadows) };
+  return { context, commit, dispose, unwrap, addCleanup: fn => cleanups.push(fn), serialize: (node, document) => serializeConnected(node, document, shadows) };
 }
 
 // Run `construct` inside an optional reactive scope (e.g. alien-signals effectScope)
@@ -487,7 +522,7 @@ function executeRender(render, session, props, scope) {
 export function renderToString(Component, { document, props, scope } = {}) {
   if (!document) throw new TypeError('renderToString needs a DOM document, e.g. from LinkeDOM (see hydrom/server)');
   const session = createSession({ mode: 'ssr', document, root: document.createElement('div') });
-  try { return session.serialize(executeComponent(Component, session, props, scope)); }
+  try { return session.serialize(executeComponent(Component, session, props, scope), document); }
   finally { session.dispose(); }
 }
 
@@ -551,7 +586,7 @@ export function renderRootToString(render, { document, root, props, scope } = {}
   checkRoot(root);
   if (root.ownerDocument !== document) throw new TypeError('The root belongs to another document');
   const session = createSession({ mode: 'ssr', document, root });
-  try { executeRender(render, session, props, scope); return session.serialize(root); }
+  try { executeRender(render, session, props, scope); return session.serialize(root, document); }
   finally { session.dispose(); }
 }
 

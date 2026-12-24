@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseHTML } from 'linkedom';
-import { hydrate, hydrateRoot, renderRootToString, HydrationMismatch } from '../src/index.js';
+import { hydrate, hydrateRoot, renderToString, renderRootToString, HydrationMismatch } from '../src/index.js';
 import { renderToHTML, createDocument } from '../src/server.js';
 import { attachDeclarativeShadowRoots } from './helpers/declarative-shadow-dom.js';
 
@@ -156,4 +156,59 @@ test('root API: an element that hydrates its own shadow root (the Web Components
   button.dispatchEvent(new window.Event('click'));
   assert.ok(root.hasAttribute('pressed'));
   assert.equal(root.shadowRoot.firstChild, button);
+});
+
+// Custom elements that render themselves: their constructor attaches the shadow
+// root and connectedCallback fills it, outside hydrom.
+function defineBadge(window) {
+  window.customElements.define('x-badge', class extends window.HTMLElement {
+    constructor() {
+      super();
+      this.root = this.shadowRoot ?? this.attachShadow({ mode: 'open' });  // reuse a declarative root
+    }
+    connectedCallback() {
+      this.setAttribute('role', 'status');
+      if (!this.root.firstChild) this.root.append(this.ownerDocument.createTextNode(`#${this.getAttribute('count')}`));
+    }
+  });
+}
+function Badges(document, { count = 3 } = {}) {
+  const root = document.createElement('p');
+  const badge = document.createElement('x-badge');
+  badge.setAttribute('count', String(count));
+  root.append(badge);
+  return root;
+}
+const serverWithBadge = () => {
+  const { window, document } = parseHTML('<!doctype html><html><body></body></html>');
+  defineBadge(window);
+  return document;
+};
+
+test('custom elements are connected while serializing, and their own shadow roots are written', () => {
+  const document = serverWithBadge();
+  assert.equal(renderToString(Badges, { document }),
+    '<p><x-badge role="status" count="3"><template shadowrootmode="open">#3</template></x-badge></p>');
+  assert.equal(document.body.childNodes.length, 0);
+});
+
+test('a custom element\'s own shadow root and own attributes are left to it', () => {
+  const html = renderToString(Badges, { document: serverWithBadge() });
+  const { root } = browserDocument(html);  // element not defined in the browser yet
+  const badge = root.firstChild;
+  hydrate(root, Badges);
+  assert.equal(root.firstChild, badge);
+  assert.equal(badge.shadowRoot.firstChild.nodeValue, '#3', 'its shadow root was not touched');
+  assert.equal(badge.getAttribute('role'), 'status');
+});
+
+test('attributes set by the render must still match on custom elements', () => {
+  const { root } = browserDocument(renderToString(Badges, { document: serverWithBadge() }));
+  assert.throws(() => hydrate(root, Badges, { count: 4 }), /count/);
+});
+
+test('extra attributes on ordinary elements are still a mismatch', () => {
+  const Plain = document => document.createElement('p');
+  const { root } = browserDocument('<p role="status"></p>');
+  assert.throws(() => hydrate(root, Plain), HydrationMismatch);
 });
