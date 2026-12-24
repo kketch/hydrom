@@ -5,15 +5,25 @@
 //           collection, each scenario in a fresh tab, median of 5 tabs.
 // "incremental" is a reference: a hand-written, Incremental-DOM-style walk with
 // elements opened and closed in page order. It is the target for hydrom.
+// "FluxDOM 0.1.0" runs bench/fluxdom/List.flow, compiled by FluxDOM's own
+// compiler, on its runtime. Its hydrate() wipes the server HTML and renders
+// again; its server package cannot render {#each}, so its "server HTML" is
+// its own client output.
 // Run: npm run bench   (CHROME_PATH=… to use an installed Chrome)
 import { startServer, launchBrowser } from '../test/helpers/browser.js';
+import { compileFluxList } from './fluxdom/compile.js';
+
+compileFluxList();
 
 const page = `<!doctype html><html><body><div id="host"></div>
+<script type="importmap">{"imports":{"@fluxdom/runtime":"/node_modules/@fluxdom/runtime/dist/index.js"}}</script>
 <script type="module">
 import { mount, hydrate, renderToString } from '/src/index.js';
+import { render as fluxRender } from '/bench/fluxdom/List.flow.js';
+import { hydrate as fluxHydrate } from '@fluxdom/runtime';
 const N = 1000;
 
-// 1. Plain DOM code: what FluxDOM's compiler emits, and what a hydrom component contains.
+// 1. Plain DOM code, as a hydrom component contains it (and close to what FluxDOM emits).
 function List(document) {
   const ul = document.createElement('ul');
   for (let i = 0; i < N; i++) {
@@ -83,10 +93,13 @@ function ListIncremental(dom) {
 
 const host = document.getElementById('host');
 const serverHTML = renderToString(List, { document: document.implementation.createHTMLDocument('') });
+const fluxHTML = fluxRender().outerHTML;
 window.keep = [];
 const scenarios = {
-  'direct DOM (FluxDOM-style), no server HTML': { run: () => host.append(List(document)) },
-  'FluxDOM today: server HTML, then re-render': { setup: () => { host.innerHTML = serverHTML; }, run: () => host.replaceChildren(List(document)) },
+  'plain DOM calls, no server HTML': { run: () => host.append(List(document)) },
+  'plain DOM: drop the server HTML, build again': { setup: () => { host.innerHTML = serverHTML; }, run: () => host.replaceChildren(List(document)) },
+  'FluxDOM 0.1.0 render': { run: () => host.append(fluxRender()) },
+  'FluxDOM 0.1.0 hydrate': { setup: () => { host.innerHTML = fluxHTML; }, run: () => fluxHydrate(host, fluxRender) },
   'hydrom mount': { run: () => keep.push(mount(host, List)) },
   'hydrom hydrate (default: incremental)': { setup: () => { host.innerHTML = serverHTML; }, run: () => {
     const handle = hydrate(host.firstChild, List);
@@ -148,7 +161,7 @@ const measure = async cdp => {
 // Cold: one hydration in a freshly loaded tab, as on a real page load.
 {
   const cold = {};
-  for (const name of ['hydrom hydrate (default: incremental)', 'hydrom hydrate (exact)', 'incremental hydrate', 'FluxDOM today: server HTML, then re-render']) {
+  for (const name of ['hydrom hydrate (default: incremental)', 'hydrom hydrate (exact)', 'incremental hydrate', 'FluxDOM 0.1.0 hydrate', 'FluxDOM 0.1.0 render', 'plain DOM: drop the server HTML, build again']) {
     const samples = [];
     for (let k = 0; k < 7; k++) {
       const { tab } = await fresh();

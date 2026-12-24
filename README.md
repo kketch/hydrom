@@ -214,14 +214,18 @@ The server and the browser must produce the same structure.
 
 | | Hot | Cold | Memory |
 | --- | --- | --- | --- |
-| Build the list with plain DOM calls (no server HTML) | 1.5 ms | — | 5.17 MB |
-| Throw the server HTML away and build it again | 1.6 ms | 2.0 ms | 5.17 MB |
-| `mount()` | 1.9 ms | — | 5.21 MB |
-| `hydrate()`, incremental (default) | 2.8 ms | 8.8 ms | 5.20 MB |
-| `hydrate()`, exact | 9.1 ms | 20.1 ms | 6.54 MB |
-| Reference: hand-written walk with a fixed open/close API, in page order | 1.1 ms | 2.4 ms | 5.33 MB |
+| Plain DOM calls (no server HTML) | 1.5 ms | — | 5.17 MB |
+| Plain DOM: drop the server HTML, build again | 1.6 ms | 2.3 ms | 5.17 MB |
+| [FluxDOM](https://fluxdom.onuracar.dev/) 0.1.0, render | 3.9 ms | 6.7 ms | 5.22 MB |
+| FluxDOM 0.1.0, hydrate (wipes the server HTML and renders again) | 4.0 ms | 7.1 ms | 5.21 MB |
+| hydrom `mount()` | 1.9 ms | — | 5.20 MB |
+| hydrom `hydrate()`, incremental (default) | 2.4 ms | 11.1 ms | 5.18 MB |
+| hydrom `hydrate()`, exact | 9.3 ms | 22.0 ms | 6.54 MB |
+| Reference: hand-written walk with a fixed open/close API, in page order | 1.1 ms | 3.1 ms | 5.33 MB |
 
-These numbers come from a two-core machine and vary by about ±15% from run to run. Incremental hydration keeps every server node, with no extra memory after it finishes. Most of its cold time is the JavaScript engine compiling and warming up hydrom's code on the first run. The reference walk is faster because it only supports its own API, while hydrom accepts any DOM calls.
+The FluxDOM rows run [`bench/fluxdom/List.flow`](bench/fluxdom/List.flow), compiled by FluxDOM's own compiler, on its runtime. Its `hydrate()` empties the root and renders again, so the server's nodes are replaced. Its server package cannot render `{#each}` yet, so its "server HTML" is its own client output.
+
+These numbers come from a two-core machine and vary by about ±15% from run to run. Incremental hydration keeps every server node, with no extra memory after it finishes. Most of its cold time is the JavaScript engine compiling and warming up hydrom's code on the first run. The reference walk is faster because it only supports its own API, while hydrom accepts any DOM calls. FluxDOM's compiled output is smaller code, so it starts faster cold. Hot, it is slower than plain DOM calls because every text node gets its own effect.
 
 ## Tests
 

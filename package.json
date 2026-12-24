@@ -74,6 +74,8 @@
     }
   },
   "devDependencies": {
+    "@fluxdom/compiler": "^0.1.0",
+    "@fluxdom/runtime": "^0.1.0",
     "@github/relative-time-element": "^5.5.0",
     "alien-signals": "^3.2.1",
     "d3": "^7.9.2",

@@ -1,0 +1,11 @@
+<script lang="ts">
+let rows = Array.from({ length: 1000 }, (_, i) => 'Row ' + i);
+</script>
+
+<template>
+  <ul>
+    {#each rows as row, index}
+      <li class="row"><span>{row}</span><button @click="() => row">x</button></li>
+    {/each}
+  </ul>
+</template>
