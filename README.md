@@ -66,10 +66,29 @@ Both are optional peer dependencies. The core (`hydrom`) has no dependencies and
 ## How it works
 
 1. **Components are plain functions** `(document, props, { onMount, native }) => Element`. They return one root element that is not yet attached to a page.
-2. **The `document` they get is a scoped facade.** Nothing global is patched. It creates nodes, and its `querySelector`, `querySelectorAll` and `getElementById` only search inside the component. `documentElement` is a read-only stand-in that only reports the document's namespace.
-3. **On the server** (`renderToString`), the component builds real nodes in the document you pass, for example a LinkeDOM document. Listeners are recorded but never attached. Initial form state (`value`, `checked`, `selected`) is written into attributes, so it appears in the HTML.
-4. **In the browser** (`hydrate`), the component runs again into a detached draft. hydrom compares the draft with the server DOM: node types, names, namespaces, attributes, text, comments, `<template>` content and the number of children. If anything differs, it throws a `HydrationMismatch` **before changing anything**. If they match, every node your code holds, including ones captured in closures and the `dataset`, `classList` and `style` objects, is rebound to the matching server node. Custom properties set on nodes during render (such as D3's `__data__`) are copied onto the server nodes. Then listeners are attached and `onMount` callbacks run.
-5. **`dispose()`** removes the listeners, runs the cleanups returned by `onMount` and stops the effect scope.
+2. **The `document` they get is a small scoped object.** It creates nodes, and its `querySelector`, `querySelectorAll` and `getElementById` only search inside the component. `documentElement` is a read-only stand-in that only reports the document's namespace.
+3. **On the server** (`renderToString`), the component builds real nodes in the document you pass, for example a LinkeDOM document. Listeners are skipped. Initial form state (`value`, `checked`, `selected`) is written into attributes, so it appears in the HTML.
+4. **In the browser** (`hydrate`), the component runs once more, against the server's own nodes. For that synchronous run, hydrom patches the DOM's methods:
+   - `createElement()` and its relatives return the matching server node, the next one of that kind in page order, instead of a new one;
+   - `append()`, `insertBefore()`, `textContent = …` and the other tree operations check the page instead of changing it;
+   - `addEventListener()` calls are recorded;
+   - `value`, `checked` and `selected` are compared with the server's defaults, so whatever a user typed or ticked before the script ran is kept.
+
+   At the end, hydrom checks that the component built exactly the tree on the page, attributes included. Then the listeners are attached and `onMount` callbacks run. Your code holds the real nodes from the start: there is no proxy and nothing to rebind. The patches are removed when the current task ends.
+5. **When that isn't enough**, hydrom undoes every change and falls back to *exact* hydration. That happens when the HTML differs, or when the component reads back its own unfinished DOM while rendering (see below). The component then replays into a detached draft through node proxies, and the draft is compared with the page. If anything differs, a `HydrationMismatch` is thrown **before anything changes**. If not, every node your code holds is rebound to the matching server node, including ones captured in closures and the `dataset`, `classList` and `style` objects, and custom properties set on nodes (such as D3's `__data__`) are copied over.
+6. **`dispose()`** removes the listeners, runs the cleanups returned by `onMount` and stops the effect scope.
+
+`mount()` also works on real nodes. While the component renders, hydrom records its `addEventListener()` calls so that `dispose()` can remove them.
+
+### Keeping hydration incremental
+
+Incremental hydration is the default, and code that doesn't fit it still hydrates, through the exact fallback. `handle.strategy` says which one ran. To stay on the fast path, while rendering:
+
+- **Create nodes of each kind in page order.** It doesn't matter when they are appended, or whether you create a `<ul>` before its `<li>`s. But creating the second `<p>` of a component before the first one makes the claims cross.
+- **Don't read back your own unfinished DOM.** During incremental hydration, your nodes already hold the server's content. So `selectAll()` and `querySelector()` on your own nodes, `classList.toggle()`, `className += …`, `innerHTML += …` or `if (!el.firstChild)` see the finished page. hydrom detects the difference and falls back.
+- **Avoid nodes hydrom didn't hand out**: `cloneNode()`, `importNode()`, or cloning `<template>` content into the tree.
+
+`hydrate(root, Component, props, { strategy })` takes `'auto'` (the default), `'incremental'` (a failure throws a `HydrationMismatch` with the reason instead of falling back) or `'exact'`.
 
 ## Libraries without SSR, such as D3
 
@@ -88,7 +107,7 @@ export function Chart(document, { data }) {
 }
 ```
 
-Render it with `renderToHTML` on the server and `hydrate` it in the browser, as above. D3's click handlers then receive their data on the server's `<rect>` elements, and keyed updates move those elements instead of replacing them. A separate [Framework integrations](https://github.com/kketch/hydrom/actions/workflows/frameworks.yml) workflow tests this with D3, and with GitHub's `<relative-time>` custom element, in Node and in Chromium on every push.
+Render it with `renderToHTML` on the server and `hydrate` it in the browser, as above. D3 reads back its own DOM while rendering (`selectAll()`), so it hydrates through the exact strategy. Its click handlers then receive their data on the server's `<rect>` elements, and keyed updates move those elements instead of replacing them. A separate [Framework integrations](https://github.com/kketch/hydrom/actions/workflows/frameworks.yml) workflow tests this with D3, and with GitHub's `<relative-time>` custom element, in Node and in Chromium on every push.
 
 See [Server rendering and hydration for libraries that don't have it](https://github.com/kketch/hydrom/blob/main/docs/frameworks.md) for how it works, a checklist for other libraries, and how to add a tested integration.
 
@@ -152,10 +171,10 @@ The [guide](https://github.com/kketch/hydrom/blob/main/docs/frameworks.md#web-co
 | --- | --- |
 | `renderToString(Component, { document, props?, scope? })` | Renders to an HTML string with the document you inject. |
 | `mount(target, Component, props?, { replace?, scope? })` | Renders in the browser and appends to `target` (or replaces it). Returns `{ root, dispose }`. |
-| `hydrate(root, Component, props?, { scope? })` | Attaches to server HTML whose root element is `root`. Returns `{ root, dispose }`. Throws `HydrationMismatch`. |
-| `hydrateOrMount(root, Component, props?, { onMismatch?, scope? })` | Hydrates, or replaces `root` with a fresh mount on mismatch. Returns `{ root, dispose, mode, mismatch }`. |
+| `hydrate(root, Component, props?, { scope?, strategy? })` | Attaches to server HTML whose root element is `root`. Returns `{ root, strategy, dispose }`. Throws `HydrationMismatch`. |
+| `hydrateOrMount(root, Component, props?, { onMismatch?, scope?, strategy? })` | Hydrates, or replaces `root` with a fresh mount on mismatch. Returns `{ root, dispose, mode, mismatch }`. |
 | `renderRootToString(render, { document, root?, props?, scope? })` | Like `renderToString`, for a `render({ document, root, onMount, native }, props)` that fills a root you provide. |
-| `mountRoot(root, render, props?)` / `hydrateRoot(root, render, props?, { template? })` | Live and hydrating versions of the above. Return `{ root, result, dispose }`. |
+| `mountRoot(root, render, props?)` / `hydrateRoot(root, render, props?, { template?, strategy? })` | Live and hydrating versions of the above. Return `{ root, result, dispose }`, plus `strategy` for `hydrateRoot`. |
 | `HydrationMismatch` | Error with `path` (child indexes from the root, such as `$/0/2`), `expected` and `actual`. |
 
 **Component tools**
@@ -189,12 +208,28 @@ The server and the browser must produce the same structure.
 
 `<details open>` is ignored when comparing, because people can open a `<details>` before the script runs. Live form values typed before hydration are kept.
 
+## Performance
+
+`npm run bench` measures a list of 1000 rows (an `<li>` with a label and a button with a click listener) in Chromium. Times are medians. "Hot" repeats the operation 31 times in one tab; "cold" is one run in a freshly loaded tab, as on a real page load. Memory is the JavaScript heap plus the DOM heap of the finished, interactive page, after garbage collection.
+
+| | Hot | Cold | Memory |
+| --- | --- | --- | --- |
+| Build the list with plain DOM calls (no server HTML) | 1.5 ms | — | 5.17 MB |
+| Throw the server HTML away and build it again | 1.6 ms | 2.0 ms | 5.17 MB |
+| `mount()` | 1.9 ms | — | 5.21 MB |
+| `hydrate()`, incremental (default) | 2.8 ms | 8.8 ms | 5.20 MB |
+| `hydrate()`, exact | 9.1 ms | 20.1 ms | 6.54 MB |
+| Reference: hand-written walk with a fixed open/close API, in page order | 1.1 ms | 2.4 ms | 5.33 MB |
+
+These numbers come from a two-core machine and vary by about ±15% from run to run. Incremental hydration keeps every server node, with no extra memory after it finishes. Most of its cold time is the JavaScript engine compiling and warming up hydrom's code on the first run. The reference walk is faster because it only supports its own API, while hydrom accepts any DOM calls.
+
 ## Tests
 
 `npm test` and the GitHub Actions workflow run the same component through both sides:
 
 - **Node** (`test/ssr-hydration.test.js`): `renderToHTML` produces HTML on a server LinkeDOM document. The HTML is parsed into a separate document and hydrated with the same component. The tests check that every node is the server's own node, that the HTML is unchanged, that events and signal updates work, that `dispose` works, that a mismatch changes nothing, and the fallback mount.
 - **Chromium** (`test/browser/browser.test.js`, via Playwright): Node serves the server-rendered page. Chromium loads it and hydrates it with the same module. The test tags each server node, checks the tags survive hydration, and then clicks and types for real.
+- **Incremental hydration** (`test/incremental.test.js`): the component holds the real nodes, the out-of-order fallback, undo of a failed pass, the `strategy` option, and patches removed after the task. The Chromium test checks that a value typed before hydration is kept.
 - **Shadow DOM** (`test/shadow-dom.test.js`): Declarative Shadow DOM output, nested shadow roots, hydration inside shadow roots, mismatches, closed roots.
 - **D3** (`test/frameworks/d3`, in the Framework integrations workflow): an unmodified D3 bar chart is rendered on the server and hydrated in Node and in Chromium. The tests check that the SVG nodes are kept, that click handlers get their data, that `d3.pointer` hover works, and that a keyed sort moves the server's elements.
 - **GitHub's `<relative-time>`** (`test/frameworks/relative-time`, same workflow): a component using the unmodified element is rendered on the server, shadow roots included, and hydrated in Node and in Chromium. The element can be defined before or after hydration. The tests check that the dates show before any script, that the app's nodes and the element's shadow roots are kept, and that a real click makes the element redraw in place.
@@ -207,6 +242,7 @@ npm run test:browser   # real browser (set CHROME_PATH to use an installed Chrom
 npm run test:frameworks           # D3 and <relative-time>, in Node
 npm run test:frameworks:browser   # D3 and <relative-time>, in Chromium
 npm run example        # counter example on http://localhost:3000
+npm run bench          # time and memory in Chromium
 ```
 
 ## License

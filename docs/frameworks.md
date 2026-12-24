@@ -54,7 +54,9 @@ The full chart, with axes, a keyed update, click handling and `d3.pointer` hover
 
 ## What hydrom does for the library
 
-The library only ever touches nodes through hydrom's proxies: the root you hand it, and everything it creates from that root (through `node.ownerDocument`, `appendChild`, `querySelector` and so on). That's what makes it work without changes:
+hydrom has two ways to hydrate (see [How it works](../README.md#how-it-works)). By default it runs the library once against the server's own nodes, with the DOM's methods patched for that run. D3 reads back its own DOM while rendering: `selectAll()` would find the server's finished chart before D3 has created anything. hydrom detects that, undoes everything, and uses the exact strategy instead. Other libraries that only create and append nodes stay on the incremental path.
+
+With the exact strategy, the library only ever touches nodes through hydrom's proxies: the root you hand it, and everything it creates from that root (through `node.ownerDocument`, `appendChild`, `querySelector` and so on). That's what makes it work without changes:
 
 - **On the server**, the library builds real nodes in a LinkeDOM document. Its `addEventListener` calls are recorded but never attached, and hydrom returns the HTML.
 - **In the browser**, the library runs again into a detached draft, and hydrom compares the draft with the server HTML. If they match, each proxy the library holds is pointed at the matching server node. That includes proxies kept in closures, arrays or the library's own `WeakMap`s.

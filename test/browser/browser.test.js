@@ -28,7 +28,7 @@ function page(appHtml, { hydrateProps = props } = {}) {
     const handle = hydrate(root, TodoApp, props);
     const after = [handle.root, ...handle.root.querySelectorAll('*')];
     window.handle = handle;
-    return { before: before.length, after: after.length, same: after.every((node, i) => node === before[i]) };
+    return { before: before.length, after: after.length, same: after.every((node, i) => node === before[i]), strategy: handle.strategy };
   };
   window.runHydrateOrMount = () => {
     const result = hydrateOrMount(document.querySelector('#app').firstElementChild, TodoApp, props);
@@ -62,7 +62,7 @@ test('server HTML is complete before scripts, and hydration keeps every node', a
     // Tag the server nodes, hydrate, then check the tags are still there.
     await tab.evaluate(() => document.querySelectorAll('#app *').forEach((node, i) => { node.__serverNode = i; }));
     const result = await tab.evaluate(() => window.runHydration());
-    assert.deepEqual(result, { before: 16, after: 16, same: true });
+    assert.deepEqual(result, { before: 16, after: 16, same: true, strategy: 'incremental' });
     assert.equal(await tab.evaluate(() => [...document.querySelectorAll('#app *')].every((node, i) => node.__serverNode === i)), true);
     assert.equal(await tab.locator('#app').innerHTML(), html.replace('<section class="todo-app"', '<section class="todo-app" data-mounted="true"'));
 
@@ -104,6 +104,27 @@ test('in the browser, a mismatch changes nothing and hydrateOrMount re-renders',
     assert.equal(await tab.locator('li').count(), 3);
     await tab.locator('li').first().locator('input').check();
     assert.equal(await tab.locator('.status').textContent(), '2 of 3 left');
+    assert.deepEqual(errors, []);
+  } finally {
+    await close();
+  }
+});
+
+test('in the browser, a value typed before hydration is kept', async () => {
+  const html = renderToHTML(TodoApp, { props, scope: effectScope });
+  routes.set('/typed', () => page(html));
+  const { tab, errors, close } = await open('/typed');
+  try {
+    await tab.locator('input[name=text]').fill('typed before the script');
+    await tab.locator('li input').first().check();
+    const result = await tab.evaluate(() => window.runHydration());
+    assert.equal(result.strategy, 'incremental');
+    assert.equal(await tab.locator('input[name=text]').inputValue(), 'typed before the script');
+    assert.equal(await tab.locator('li input').first().isChecked(), true, 'a box ticked before hydration stays ticked');
+    // The app reads the live value.
+    await tab.locator('input[name=text]').focus();
+    await tab.keyboard.press('Enter');
+    assert.equal(await tab.locator('li').last().locator('span').textContent(), 'typed before the script');
     assert.deepEqual(errors, []);
   } finally {
     await close();

@@ -35,6 +35,23 @@ const EMPTY = [];
 const isCustomElement = node => node.localName.includes('-');
 const ignoredAttribute = (node, name) => name === 'open' && node.localName === 'details';
 
+// Hooks for mount and server rendering (no pass): listeners are recorded for
+// dispose() when mounting, and skipped on the server, where initial form values
+// are also copied into attributes and shadow roots are noted for serialization.
+let rendering = null;
+
+// Server rendering: write initial form state into attributes so the HTML carries it.
+function reflectFormValue(node, key, value) {
+  const name = node.localName;
+  if (key === 'checked' && name === 'input') node.toggleAttribute('checked', !!value);
+  else if (key === 'selected' && name === 'option') node.toggleAttribute('selected', !!value);
+  else if (key === 'value' && name === 'input' && !['password', 'file'].includes(String(node.type).toLowerCase())) node.setAttribute('value', String(value ?? ''));
+  else if (key === 'value' && name === 'textarea') node.textContent = String(value ?? '');
+  else if (key === 'value' && name === 'select') {
+    for (const option of Array.from(node.options || node.querySelectorAll('option'))) option.toggleAttribute('selected', !!option.selected);
+  }
+}
+
 // The active pass. Every patched method checks it first: with no pass, or for
 // nodes outside the pass, the original method runs.
 let pass = null;
@@ -511,7 +528,7 @@ function buildPatches(samples) {
   const element = { [ELEMENTS]: [htmlElement, svgElement] };
   const each = (object, fn) => object && object[ELEMENTS] ? object[ELEMENTS].forEach(fn) : fn(object);
   const method = (target, key, make) => each(target, object => methodFor(object, key, make));
-  const setter = (target, key, make) => each(target, object => setterFor(object, key, make));
+  const setter = (target, key, make, attribute) => each(target, object => setterFor(object, key, make, attribute));
   const getter = (target, key, make) => each(target, object => getterFor(object, key, make));
   const methodFor = (object, key, make) => {
     const found = owner(object, key);
@@ -523,14 +540,20 @@ function buildPatches(samples) {
     if (byKey.has(key)) return;
     byKey.set(key, { original: descriptor, patched: { ...descriptor, value: make(descriptor.value) } });
   };
-  const setterFor = (object, key, make) => {
-    const found = owner(object, key);
+  const setterFor = (object, key, make, attribute) => {
+    let found = owner(object, key);
+    if (!found && attribute) {
+      // Missing in this DOM implementation (LinkeDOM's input.checked): a
+      // stand-in tied to the attribute, as in browsers, while installed.
+      const proto = Object.getPrototypeOf(object);
+      found = [proto, { configurable: true, enumerable: true, get() { return this.hasAttribute(attribute); }, set(value) { this.toggleAttribute(attribute, !!value); } }, true];
+    }
     if (!found || typeof found[1].set !== 'function') return;
     const [proto, descriptor] = found;
     let byKey = patches.get(proto);
     if (!byKey) patches.set(proto, byKey = new Map());
     if (byKey.has(key)) return;
-    byKey.set(key, { original: descriptor, patched: { ...descriptor, set: make(descriptor.set, descriptor.get) } });
+    byKey.set(key, { original: found[2] ? undefined : descriptor, patched: { ...descriptor, set: make(descriptor.set, descriptor.get) } });
   };
   const getterFor = (object, key, make) => {
     const found = owner(object, key);
@@ -678,7 +701,14 @@ function buildPatches(samples) {
 
   // Shadow roots: the browser built them from <template shadowrootmode>.
   method(element, 'attachShadow', original => function (init) {
-    if (pass === null || !pass.claimed.has(this)) return original.call(this, init);
+    if (pass === null) {
+      const shadowRoot = original.call(this, init);
+      if (rendering !== null && rendering.ssr) {
+        rendering.shadows.set(this, { root: shadowRoot, init: { mode: init?.mode, delegatesFocus: !!init?.delegatesFocus, clonable: !!init?.clonable, serializable: !!init?.serializable } });
+      }
+      return shadowRoot;
+    }
+    if (!pass.claimed.has(this)) return original.call(this, init);
     const existing = this.shadowRoot;
     if (init?.mode !== 'open') fail('closed shadow roots cannot be hydrated, use mode "open"');
     if (!existing) fail(`<${this.localName}> has no shadow root in the server HTML (was it inserted with innerHTML?)`);
@@ -694,42 +724,83 @@ function buildPatches(samples) {
 
   // Listeners: recorded now, attached when hydration succeeds.
   method(element, 'addEventListener', original => function (type, listener, options) {
-    if (pass === null || !pass.claimed.has(this)) return original.call(this, type, listener, options);
+    if (pass === null) {
+      if (rendering === null) return original.call(this, type, listener, options);
+      if (rendering.ssr) return;
+      original.call(this, type, listener, options);
+      if (listener != null) rendering.listeners.push({ target: this, type: String(type), listener, options });
+      return;
+    }
+    if (!pass.claimed.has(this)) return original.call(this, type, listener, options);
     if (listener == null) return;
     pass.listeners.push({ target: this, type: String(type), listener, options });
   });
-  method(element, 'removeEventListener', original => function (type, listener, options) {
-    if (pass === null || !pass.claimed.has(this)) return original.call(this, type, listener, options);
+  const withoutListener = (records, target, type, listener, options) => {
     const capture = typeof options === 'boolean' ? options : !!options?.capture;
-    pass.listeners = pass.listeners.filter(r => !(r.target === this && r.type === String(type) && r.listener === listener &&
+    return records.filter(r => !(r.target === target && r.type === String(type) && r.listener === listener &&
       (typeof r.options === 'boolean' ? r.options : !!r.options?.capture) === capture));
+  };
+  method(element, 'removeEventListener', original => function (type, listener, options) {
+    if (pass === null) {
+      if (rendering === null) return original.call(this, type, listener, options);
+      if (rendering.ssr) return;
+      rendering.listeners = withoutListener(rendering.listeners, this, type, listener, options);
+      return original.call(this, type, listener, options);
+    }
+    if (!pass.claimed.has(this)) return original.call(this, type, listener, options);
+    pass.listeners = withoutListener(pass.listeners, this, type, listener, options);
   });
 
   // Form state: compared with the server's defaults, never written, so that a
   // value typed (or a box ticked) before hydration is kept.
   setter(input, 'value', original => function (value) {
-    if (pass === null || !pass.claimed.has(this)) return original.call(this, value);
+    if (pass === null) {
+      const result = original.call(this, value);
+      if (rendering !== null && rendering.ssr) reflectFormValue(this, 'value', value);
+      return result;
+    }
+    if (!pass.claimed.has(this)) return original.call(this, value);
     const type = String(this.type).toLowerCase();
     if (type === 'password' || type === 'file') return;
     noteWrite(this, 'value');
     if ((this.getAttribute('value') ?? '') !== String(value ?? '')) fail(`<input> value: the server sent ${JSON.stringify(this.getAttribute('value') ?? '')}, the render set ${JSON.stringify(String(value ?? ''))}`);
   });
   setter(input, 'checked', original => function (value) {
-    if (pass === null || !pass.claimed.has(this)) return original.call(this, value);
+    if (pass === null) {
+      const result = original.call(this, value);
+      if (rendering !== null && rendering.ssr) reflectFormValue(this, 'checked', value);
+      return result;
+    }
+    if (!pass.claimed.has(this)) return original.call(this, value);
     noteWrite(this, 'checked');
     if (this.hasAttribute('checked') !== !!value) fail('<input> checked differs from the server');
-  });
+  }, 'checked');
   setter(textarea, 'value', original => function (value) {
-    if (pass === null || !pass.claimed.has(this)) return original.call(this, value);
+    if (pass === null) {
+      const result = original.call(this, value);
+      if (rendering !== null && rendering.ssr) reflectFormValue(this, 'value', value);
+      return result;
+    }
+    if (!pass.claimed.has(this)) return original.call(this, value);
     textSetter(this, value);
   });
   setter(option, 'selected', original => function (value) {
-    if (pass === null || !pass.claimed.has(this)) return original.call(this, value);
+    if (pass === null) {
+      const result = original.call(this, value);
+      if (rendering !== null && rendering.ssr) reflectFormValue(this, 'selected', value);
+      return result;
+    }
+    if (!pass.claimed.has(this)) return original.call(this, value);
     noteWrite(this, 'selected');
     if (this.hasAttribute('selected') !== !!value) fail('<option> selected differs from the server');
-  });
+  }, 'selected');
   setter(select, 'value', original => function (value) {
-    if (pass === null || !pass.claimed.has(this)) return original.call(this, value);
+    if (pass === null) {
+      const result = original.call(this, value);
+      if (rendering !== null && rendering.ssr) reflectFormValue(this, 'value', value);
+      return result;
+    }
+    if (!pass.claimed.has(this)) return original.call(this, value);
     for (const option of this.querySelectorAll('option')) {
       if (pass.claimed.has(option)) noteWrite(option, 'selected');
       if (option.hasAttribute('selected') !== (option.value === String(value))) fail('<select> value differs from the server');
@@ -778,8 +849,15 @@ function buildPatches(samples) {
     });
   }
 
+  const FORM = new Set([input, textarea, option, select].map(sample => Object.getPrototypeOf(sample)));
+  const groupOf = (proto, key) => key === 'addEventListener' || key === 'removeEventListener' ? 'listeners'
+    : key === 'attachShadow' ? 'shadow'
+    : ['value', 'checked', 'selected'].includes(key) && [...FORM].some(p => p === proto || p.isPrototypeOf?.(proto) || proto.isPrototypeOf?.(p)) ? 'form'
+    : 'hydrate';
   const list = [];
-  for (const [proto, byKey] of patches) for (const [key, entry] of byKey) list.push([proto, key, entry.original, entry.patched]);
+  for (const [proto, byKey] of patches) for (const [key, entry] of byKey) {
+    list.push({ proto, key, original: entry.original, patched: entry.patched, group: groupOf(proto, key), installed: false });
+  }
   return list;
 }
 
@@ -804,7 +882,7 @@ function realmFor(document) {
       const probe = new Observer(() => {});
       probe.observe(parent, { subtree: true, attributes: true });
       child.setAttribute('data-probe', '');
-      useObserver = probe.takeRecords().length > 0 && !globalThis.__noObserver;
+      useObserver = probe.takeRecords().length > 0;
       probe.disconnect();
     } catch (_) { useObserver = false; }
   }
@@ -826,11 +904,52 @@ function realmFor(document) {
   return realm;
 }
 
-function install(realm) {
-  for (const [proto, key, , patched] of realm.patches) Object.defineProperty(proto, key, patched);
+const ALL = ['listeners', 'shadow', 'form', 'hydrate'];
+const SSR = ['listeners', 'shadow', 'form'];
+const MOUNT = ['listeners'];
+
+// Patches stay installed until the current task ends, so that several renders
+// in one task (islands) share them: installing and removing them changes the
+// DOM prototypes, which makes the engine drop optimized code.
+function ensureInstalled(realm, groups) {
+  let changed = false;
+  for (const entry of realm.patches) {
+    if (!entry.installed && groups.includes(entry.group)) {
+      Object.defineProperty(entry.proto, entry.key, entry.patched);
+      entry.installed = changed = true;
+    }
+  }
+  if (changed && !realm.removal) {
+    realm.removal = true;
+    queueMicrotask(() => {
+      realm.removal = false;
+      if (pass !== null || rendering !== null) return;
+      for (const entry of realm.patches) {
+        if (!entry.installed) continue;
+        if (entry.original) Object.defineProperty(entry.proto, entry.key, entry.original);
+        else delete entry.proto[entry.key];
+        entry.installed = false;
+      }
+    });
+  }
 }
-function uninstall(realm) {
-  for (const [proto, key, original] of realm.patches) Object.defineProperty(proto, key, original);
+
+/**
+ * Runs `run` with the hooks for mounting ('mount': listeners recorded for
+ * dispose) or server rendering ('ssr': listeners skipped, form values reflected
+ * into attributes, shadow roots noted). Returns { result, listeners, shadows }.
+ */
+export function renderWith(document, kind, run) {
+  const realm = realmFor(document);
+  ensureInstalled(realm, kind === 'ssr' ? SSR : MOUNT);
+  const previous = rendering;
+  const hooks = rendering = { ssr: kind === 'ssr', listeners: [], shadows: new Map() };
+  try {
+    const result = run();
+    return { result, listeners: hooks.listeners, shadows: hooks.shadows };
+  } finally {
+    rendering = previous;
+  }
 }
 
 /**
@@ -870,16 +989,7 @@ export function claimTree({ root, component, keepChildren, render }) {
   };
   pass = state;
   let result;
-  // Patches stay installed until the current task ends, so that several
-  // hydrations in one task (islands) share them: installing and removing them
-  // changes the DOM prototypes, which makes the engine drop optimized code.
-  if (!realm.installed) {
-    install(realm);
-    realm.installed = true;
-    queueMicrotask(() => {
-      if (pass === null && realm.installed) { uninstall(realm); realm.installed = false; }
-    });
-  }
+  ensureInstalled(realm, ALL);
   try {
     if (component) state.cursor = root;
     else {

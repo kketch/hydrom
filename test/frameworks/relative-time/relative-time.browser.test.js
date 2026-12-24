@@ -23,7 +23,7 @@ const page = html => `<!doctype html>
   import { hydrate } from 'hydrom';
   import { CommitList } from '/test/frameworks/relative-time/commit-list.js';
   window.runDefine = () => import('@github/relative-time-element');
-  window.runHydration = () => { window.handle = hydrate(document.querySelector('#app > section'), CommitList, ${JSON.stringify(props)}); };
+  window.runHydration = () => { window.handle = hydrate(document.querySelector('#app > section'), CommitList, ${JSON.stringify(props)}); window.strategy = window.handle.strategy; };
   window.ready = true;
 </script></body></html>`;
 
@@ -59,6 +59,7 @@ for (const order of [['runDefine', 'runHydration'], ['runHydration', 'runDefine'
       await tag(tab);
       for (const step of order) await tab.evaluate(name => window[name](), step);
       await tab.waitForFunction(() => document.querySelector('relative-time') instanceof customElements.get('relative-time'));
+      assert.equal(await tab.evaluate(() => window.strategy), 'incremental');
       assert.deepEqual(await untouched(tab), { app: true, shadows: true }, 'app nodes, shadow roots and spans are the server ones');
       assert.deepEqual(await texts(tab), ['December 24, 2026', 'December 24, 2026', 'December 23, 2026']);
 

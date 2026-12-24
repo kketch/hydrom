@@ -49,6 +49,22 @@ export interface Handle<R extends Element = Element> {
   dispose(): void;
 }
 
+/**
+ * How hydration attaches to the server HTML.
+ * - 'incremental': the component runs once against the server's own nodes,
+ *   with the DOM's methods patched for that run. No proxies.
+ * - 'exact': the component replays into a draft through node proxies, which
+ *   are then rebound to the server nodes.
+ * - 'auto' (default): incremental, falling back to exact when the component
+ *   reads back its own unfinished DOM or the HTML differs.
+ */
+export type HydrationStrategy = 'auto' | 'incremental' | 'exact';
+
+export interface HydrationHandle<R extends Element = Element> extends Handle<R> {
+  /** The strategy that hydrated this root. */
+  strategy: 'incremental' | 'exact';
+}
+
 export interface HydrateOrMountHandle<R extends Element = Element> extends Handle<R> {
   mode: 'hydrated' | 'mounted';
   mismatch: HydrationMismatch | null;
@@ -73,15 +89,15 @@ export declare function hydrate<P>(
   root: Element,
   component: Component<P>,
   props?: P,
-  options?: { scope?: Scope }
-): Handle;
+  options?: { scope?: Scope; strategy?: HydrationStrategy }
+): HydrationHandle;
 
 /** Hydrate if the HTML matches; otherwise replace it with a fresh mount. */
 export declare function hydrateOrMount<P>(
   root: Element,
   component: Component<P>,
   props?: P,
-  options?: { scope?: Scope; onMismatch?: (error: HydrationMismatch) => void }
+  options?: { scope?: Scope; strategy?: HydrationStrategy; onMismatch?: (error: HydrationMismatch) => void }
 ): HydrateOrMountHandle;
 
 /** Context of a root render: like ComponentTools plus the root element to fill. */
@@ -116,5 +132,5 @@ export declare function hydrateRoot<P, T>(
   root: Element,
   render: RootRender<P, T>,
   props?: P,
-  options?: { template?: Element; scope?: Scope }
-): RootHandle<T>;
+  options?: { template?: Element; scope?: Scope; strategy?: HydrationStrategy }
+): RootHandle<T> & { strategy: 'incremental' | 'exact' };

@@ -10,7 +10,6 @@ import { startServer, launchBrowser } from '../test/helpers/browser.js';
 
 const page = `<!doctype html><html><body><div id="host"></div>
 <script type="module">
-if (location.search.includes('noobserver')) globalThis.__noObserver = true;
 import { mount, hydrate, renderToString } from '/src/index.js';
 const N = 1000;
 

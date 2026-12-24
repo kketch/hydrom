@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Incremental hydration is the default. The component runs once against the server's own nodes, with the DOM's methods patched for that synchronous run, so it holds the real nodes with no proxies. When the HTML differs, or the component reads back its own unfinished DOM, every change is undone and exact hydration runs instead.
+- `strategy` option for `hydrate`, `hydrateOrMount` and `hydrateRoot` (`'auto'`, `'incremental'`, `'exact'`); handles report the `strategy` used.
+- `mount`, `mountRoot` and server rendering work on real nodes, without proxies.
+- Exact hydration compares attributes as strings, without sorting or JSON, and walks children through sibling links: about twice as fast.
+- Fixed: hydration made the browser keep an `Attr` node for every server attribute, through `element.attributes`.
+- Values typed and boxes ticked before hydration are kept, with either strategy.
+- `npm run bench`: time and memory in Chromium.
 - Shadow DOM: server rendering writes shadow roots as Declarative Shadow DOM (`<template shadowrootmode>`), and hydration compares and takes over open shadow roots along with the light DOM. Closed roots render on the server, and hydrating one reports a clear mismatch.
 - Custom elements that render themselves: the rendered tree is connected to the document while it is serialized, so `connectedCallback` runs as on a page, and their own open shadow roots are written too. Hydration leaves a custom element's own shadow root, and attributes it set on itself, to the element.
 - Integration tests with GitHub's `<relative-time>` custom element in Node and Chromium.

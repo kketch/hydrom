@@ -21,7 +21,7 @@
 // nodes. Either way, real DOM nodes are never replaced, and nothing changes in
 // the page if the structure does not match.
 
-import { claimTree, ClaimFailed } from './claim.js';
+import { claimTree, ClaimFailed, renderWith } from './claim.js';
 
 export const VERSION = '0.1.0';
 
@@ -210,8 +210,9 @@ const documentStandIn = nativeDocument => Object.freeze({
   nodeName: nativeDocument.documentElement?.nodeName ?? 'HTML'
 });
 
-// A session without proxies, for incremental hydration: the component works on
-// the real nodes. Listeners come from the pass and are attached on success.
+// A session without proxies, for server rendering, mounting and incremental
+// hydration: the component works on real nodes. Listeners come from the render
+// hooks or the hydration pass.
 function createDirectSession({ document: nativeDocument, root: initialRoot }) {
   let phase = 'render';
   let currentRoot = initialRoot;
@@ -252,11 +253,12 @@ function createDirectSession({ document: nativeDocument, root: initialRoot }) {
   }
   const context = Object.freeze({ document, root: initialRoot, onMount, native });
 
-  function commit(realRoot, recorded) {
+  // `recorded` listeners are attached here, unless the render already did (mount).
+  function commit(realRoot, recorded, attached = false) {
     currentRoot = realRoot;
     phase = 'live';
     listeners = recorded;
-    for (const { target, type, listener, options } of listeners) target.addEventListener(type, listener, options);
+    if (!attached) for (const { target, type, listener, options } of listeners) target.addEventListener(type, listener, options);
     for (const callback of mountCallbacks.splice(0)) runMountCallback(callback);
   }
 
@@ -279,6 +281,7 @@ function createDirectSession({ document: nativeDocument, root: initialRoot }) {
   return { context, commit, dispose, unwrap: value => value, addCleanup: fn => cleanups.push(fn) };
 }
 
+// Node proxies: only for exact hydration (see the top of this file).
 function createSession({ mode, document: nativeDocument, root: initialRoot }) {
   let phase = 'render';
   let currentRoot = initialRoot;
@@ -651,21 +654,24 @@ function executeRender(render, session, props, scope) {
 /** Render a component to HTML with an injected DOM document (server side). */
 export function renderToString(Component, { document, props, scope } = {}) {
   if (!document) throw new TypeError('renderToString needs a DOM document, e.g. from LinkeDOM (see hydrom/server)');
-  const session = createSession({ mode: 'ssr', document, root: null });
-  try { return session.serialize(executeComponent(Component, session, props, scope), document); }
-  finally { session.dispose(); }
+  const session = createDirectSession({ document, root: null });
+  try {
+    const { result: root, shadows } = renderWith(document, 'ssr', () => executeComponent(Component, session, props, scope));
+    return serializeConnected(root, document, shadows);
+  } finally { session.dispose(); }
 }
 
 /** Create a component in the browser and append it to `target` (or replace `target`). */
 export function mount(target, Component, props, { scope, replace = false } = {}) {
   checkRoot(target);
   const document = target.ownerDocument;
-  const session = createSession({ mode: 'live', document, root: null });
+  const session = createDirectSession({ document, root: null });
   let root;
   try {
-    root = executeComponent(Component, session, props, scope);
+    const rendered = renderWith(document, 'mount', () => executeComponent(Component, session, props, scope));
+    root = rendered.result;
     if (replace) target.replaceWith(root); else target.appendChild(root);
-    session.commit(root);
+    session.commit(root, rendered.listeners, true);
     return { root, dispose: session.dispose };
   } catch (error) {
     if (root?.parentNode) root.remove();
@@ -726,19 +732,21 @@ export function renderRootToString(render, { document, root, props, scope } = {}
   root ??= document.createElement('div');
   checkRoot(root);
   if (root.ownerDocument !== document) throw new TypeError('The root belongs to another document');
-  const session = createSession({ mode: 'ssr', document, root });
-  try { executeRender(render, session, props, scope); return session.serialize(root, document); }
-  finally { session.dispose(); }
+  const session = createDirectSession({ document, root });
+  try {
+    const { shadows } = renderWith(document, 'ssr', () => executeRender(render, session, props, scope));
+    return serializeConnected(root, document, shadows);
+  } finally { session.dispose(); }
 }
 
 /** Render live into an element you own. */
 export function mountRoot(root, render, props, { scope } = {}) {
   checkRoot(root);
-  const session = createSession({ mode: 'live', document: root.ownerDocument, root });
+  const session = createDirectSession({ document: root.ownerDocument, root });
   try {
-    const result = executeRender(render, session, props, scope);
-    session.commit(root);
-    return { root, result, dispose: session.dispose };
+    const rendered = renderWith(root.ownerDocument, 'mount', () => executeRender(render, session, props, scope));
+    session.commit(root, rendered.listeners, true);
+    return { root, result: rendered.result, dispose: session.dispose };
   } catch (error) { return cleanupOnError(session, error); }
 }
 

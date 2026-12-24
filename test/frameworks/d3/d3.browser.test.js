@@ -21,6 +21,7 @@ const page = html => `<!doctype html>
   window.runHydration = () => {
     const root = document.querySelector('#app > figure');
     window.handle = hydrate(root, BarChart, ${JSON.stringify(props)});
+    return window.handle.strategy;
   };
   window.ready = true;
 </script></body></html>`;
@@ -44,7 +45,9 @@ test('Chromium hydrates the server-rendered D3 chart and D3 keeps working on it'
     assert.equal(await tab.locator('rect').count(), 5);
 
     await tab.evaluate(() => document.querySelectorAll('#app *').forEach((node, i) => { node.__serverIndex = i; }));
-    await tab.evaluate(() => window.runHydration());
+    // D3 reads back its own DOM while rendering (selectAll), so hydrom falls
+    // back to exact hydration, which keeps the server nodes too.
+    assert.equal(await tab.evaluate(() => window.runHydration()), 'exact');
     assert.equal(await tab.locator('#app').innerHTML(), html, 'hydration changed nothing');
     assert.equal(await tab.evaluate(() => [...document.querySelectorAll('#app *')].every((node, i) => node.__serverIndex === i)), true,
       'every element is still the one from the server');

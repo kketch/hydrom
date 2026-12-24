@@ -15,7 +15,9 @@ const Counter: Component<{ start: number }, HTMLButtonElement> = (document, { st
 const html: string = renderToHTML(Counter, { props: { start: 1 } });
 const again: string = renderToString(Counter, { document: createDocument(), props: { start: 1 } });
 declare const root: Element;
-const handle = hydrate(root, Counter, { start: 1 });
+const handle = hydrate(root, Counter, { start: 1 }, { strategy: 'auto' });
+const used: 'incremental' | 'exact' = handle.strategy;
+void used;
 handle.dispose();
 const live = mount(root, Counter, { start: 2 });
 const button: HTMLButtonElement = live.root;
