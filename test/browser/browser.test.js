@@ -5,18 +5,12 @@
 //   4. The test checks that every server node is kept, then uses real clicks and typing.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
-import { readFile } from 'node:fs/promises';
-import { extname, join, normalize } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright';
+import { startServer, launchBrowser, openPage } from '../helpers/browser.js';
 import { renderToHTML } from '../../src/server.js';
 import { effectScope } from '../../src/signals.js';
 import { TodoApp } from '../fixtures/todo-app.js';
 
-const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const props = { title: 'Groceries', items: ['Milk', 'Eggs', 'Bread'] };
-const types = { '.js': 'text/javascript', '.mjs': 'text/javascript', '.html': 'text/html' };
 
 function page(appHtml, { hydrateProps = props } = {}) {
   return `<!doctype html>
@@ -48,44 +42,13 @@ let server, browser, origin;
 const routes = new Map();
 
 before(async () => {
-  server = createServer(async (request, response) => {
-    const url = new URL(request.url, 'http://localhost');
-    if (url.pathname === '/favicon.ico') { response.writeHead(204); return response.end(); }
-    if (routes.has(url.pathname)) {
-      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-      return response.end(routes.get(url.pathname)());
-    }
-    const file = normalize(join(ROOT, url.pathname));
-    if (!file.startsWith(ROOT)) { response.writeHead(403); return response.end(); }
-    try {
-      const body = await readFile(file);
-      response.writeHead(200, { 'content-type': types[extname(file)] || 'application/octet-stream' });
-      response.end(body);
-    } catch {
-      response.writeHead(404); response.end();
-    }
-  });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  origin = `http://127.0.0.1:${server.address().port}`;
-  // CHROME_PATH lets you use an installed Chrome; CI uses Playwright's own Chromium.
-  browser = await chromium.launch(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH, args: ['--no-sandbox'] } : {});
+  server = await startServer(routes);
+  origin = server.origin;
+  browser = await launchBrowser();
 });
+after(async () => { await browser?.close(); await server?.close(); });
 
-after(async () => {
-  await browser?.close();
-  await new Promise(resolve => server ? server.close(resolve) : resolve());
-});
-
-async function open(path) {
-  const context = await browser.newContext();
-  const tab = await context.newPage();
-  const errors = [];
-  tab.on('pageerror', error => errors.push(error.message));
-  tab.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
-  await tab.goto(origin + path);
-  await tab.waitForFunction(() => window.ready === true);
-  return { tab, errors, close: () => context.close() };
-}
+const open = path => openPage(browser, origin + path).then(({ page, errors, close }) => ({ tab: page, errors, close }));
 
 test('server HTML is complete before scripts, and hydration keeps every node', async () => {
   const html = renderToHTML(TodoApp, { props, scope: effectScope });

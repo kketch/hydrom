@@ -194,3 +194,22 @@ test('root-render API: render into a root, then hydrate it', () => {
   assert.equal(root.firstChild, p);
   assert.equal(p.textContent, 'Clicked');
 });
+
+test('custom properties set on nodes during render move to the server nodes', () => {
+  const marker = Symbol('instance');
+  function Tagged(document, { label }) {
+    const root = document.createElement('div');
+    const child = document.createElement('span');
+    child.textContent = label;
+    child.__data__ = { label };  // the way d3 stores data
+    root[marker] = 'instance';    // the way libraries keep instance pointers
+    root.append(child);
+    return root;
+  }
+  const { root } = serverThenBrowser(Tagged, { label: 'x' });
+  const span = root.firstChild;
+  assert.equal(span.__data__, undefined, 'nothing is serialized into the HTML');
+  hydrate(root, Tagged, { label: 'x' });
+  assert.deepEqual(span.__data__, { label: 'x' });
+  assert.equal(root[marker], 'instance');
+});

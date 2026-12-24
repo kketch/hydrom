@@ -233,7 +233,9 @@ function createSession({ mode, document: nativeDocument, root: initialRoot }) {
   function wrapNode(node) {
     const existing = nodeSlots.get(node);
     if (existing) return existing.proxy;
-    const slot = { node, proxy: null, subobjects: new Map() };
+    // expandos: custom properties set through the proxy (d3's __data__, a library's
+    // instance pointer…). Hydration copies them onto the matching server node.
+    const slot = { node, proxy: null, subobjects: new Map(), expandos: null };
     const proxy = new Proxy({}, {
       get(_target, key) {
         const actual = slot.node;
@@ -256,11 +258,16 @@ function createSession({ mode, document: nativeDocument, root: initialRoot }) {
       },
       set(_target, key, value) {
         if (typeof key === 'string' && key.startsWith('on')) return setEventProperty(slot, key, value);
+        const expando = !(key in slot.node);
         const result = Reflect.set(slot.node, key, unwrap(value), slot.node);
+        if (result && expando) (slot.expandos ??= new Set()).add(key);
         if (result) reflectInitialFormValue(slot.node, key, value);
         return result;
       },
-      deleteProperty(_target, key) { return Reflect.deleteProperty(slot.node, key); },
+      deleteProperty(_target, key) {
+        slot.expandos?.delete(key);
+        return Reflect.deleteProperty(slot.node, key);
+      },
       has(_target, key) { return key in slot.node; },
       getPrototypeOf() { return Object.getPrototypeOf(slot.node); }
     });
@@ -276,7 +283,18 @@ function createSession({ mode, document: nativeDocument, root: initialRoot }) {
 
   // A deliberately small, scoped document API. Layout, media queries, window and
   // DOM outside the component belong in onMount.
+  // Libraries such as D3 check the document's namespace before creating HTML
+  // elements. This read-only stand-in reports it without exposing the real
+  // <html> element, which stays reachable only through onMount.
+  const documentElement = Object.freeze({
+    nodeType: 1,
+    namespaceURI: nativeDocument.documentElement?.namespaceURI ?? 'http://www.w3.org/1999/xhtml',
+    localName: nativeDocument.documentElement?.localName ?? 'html',
+    nodeName: nativeDocument.documentElement?.nodeName ?? 'HTML'
+  });
+
   document = Object.freeze({
+    documentElement,
     createElement: (...args) => wrap(nativeDocument.createElement(...args)),
     createElementNS: (...args) => wrap(nativeDocument.createElementNS(...args)),
     createTextNode: (...args) => wrap(nativeDocument.createTextNode(...args)),
@@ -320,7 +338,10 @@ function createSession({ mode, document: nativeDocument, root: initialRoot }) {
       const realSlots = new WeakMap();
       for (const [draft, real] of pairs) {
         const slot = nodeSlots.get(draft);
-        if (slot) { slot.node = real; realSlots.set(real, slot); }
+        if (!slot) continue;
+        if (slot.expandos) for (const key of slot.expandos) real[key] = draft[key];
+        slot.node = real;
+        realSlots.set(real, slot);
       }
       for (const [draft, real] of pairs) {
         const slot = realSlots.get(real);
