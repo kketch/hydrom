@@ -6,9 +6,9 @@
 
 Server-render plain DOM code and hydrate it in the browser. No framework, no JSX, no compiler, no virtual DOM.
 
-You write a component once with the normal DOM API (`createElement`, `append`, `addEventListener`…). hydrom runs it on the server to produce HTML. In the browser it runs the same function again and attaches it to the existing HTML: it keeps the server's nodes, and connects your listeners and references to them.
+You write a component once with the normal DOM API (`createElement`, `append`, `addEventListener`…), or however you want, really. hydrom runs it on the server to produce HTML, and then hydrates it. It works by implementing the DOM API with hydration support. In the browser it runs the same function again and attaches it to the existing HTML: it keeps the server's nodes, and connects your listeners and references to them.
 
-## Why I built it
+## Why
 
 I built an app with AI, and it doesn't use React, Vue, Svelte or any other framework. Its UI is plain JavaScript working with the DOM. As the app grew, I needed server-side rendering and static pages, plus hydration, so that the client-side code could take over the server-rendered page seamlessly.
 
