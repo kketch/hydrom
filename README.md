@@ -189,7 +189,7 @@ The same functions with `scope` already set to alien-signals' `effectScope`. Als
 
 ### `hydrom/server`
 
-- `createDocument(html?)` returns a new LinkeDOM document.
+- `createDocument(html?)` returns a new LinkeDOM document: an empty page, or `html` parsed.
 - `renderToHTML(Component, { props?, document?, scope? })` renders with a fresh document per call.
 
 On Cloudflare Workers, use `import { parseHTML } from 'linkedom/worker'` and pass its `document` to `renderToString`.
