@@ -19,7 +19,7 @@ client-side hydration.
   it can't handle, was not wanted; falling back to LinkeDOM in a "no LinkeDOM" variant
   made no sense.
 - **Unsupported selectors throw** (`:nth-child` and others), so it covers less than LinkeDOM.
-- **About 750 more lines to maintain.**
+- **About 850 more lines to maintain.**
 
 ## Measurements (1000-row list in Node 22, two-core sandbox)
 
