@@ -23,7 +23,6 @@ export function effect(fn) {
 export const renderToString = (Component, options = {}) => core.renderToString(Component, { ...options, scope: effectScope });
 export const mount = (target, Component, props, options = {}) => core.mount(target, Component, props, { ...options, scope: effectScope });
 export const hydrate = (root, Component, props, options = {}) => core.hydrate(root, Component, props, { ...options, scope: effectScope });
-export const hydrateOrMount = (root, Component, props, options = {}) => core.hydrateOrMount(root, Component, props, { ...options, scope: effectScope });
 export const renderRootToString = (render, options = {}) => core.renderRootToString(render, { ...options, scope: effectScope });
 export const mountRoot = (root, render, props, options = {}) => core.mountRoot(root, render, props, { ...options, scope: effectScope });
 export const hydrateRoot = (root, render, props, options = {}) => core.hydrateRoot(root, render, props, { ...options, scope: effectScope });

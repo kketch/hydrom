@@ -83,7 +83,7 @@ test('hydrating before the element is defined works too', async () => {
 test('attributes the component sets are still compared', () => {
   const { root } = browser();
   const changed = { commits: [{ ...sampleCommits[0], date: '2026-12-31T12:00:00Z' }, ...sampleCommits.slice(1)] };
-  assert.throws(() => hydrate(root, CommitList, changed), error => {
+  assert.throws(() => hydrate(root, CommitList, changed, { strategy: 'incremental' }), error => {
     assert.ok(error instanceof HydrationMismatch);
     assert.match(error.message, /datetime/);
     return true;

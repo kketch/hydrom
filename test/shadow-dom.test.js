@@ -105,9 +105,9 @@ test('hydration follows shadow roots inside shadow roots', () => {
 test('a difference inside the shadow root is a mismatch, and nothing changes', () => {
   const { root } = browserDocument(renderToHTML(Card, { props: { title: 'Server' } }));
   const before = root.shadowRoot.querySelector('.title').textContent;
-  assert.throws(() => hydrate(root, Card, { title: 'Client' }), error => {
+  assert.throws(() => hydrate(root, Card, { title: 'Client' }, { strategy: 'incremental' }), error => {
     assert.ok(error instanceof HydrationMismatch);
-    assert.equal(error.path, '$/shadow/1/0');
+    assert.match(error.reason, /"Client"/);
     return true;
   });
   assert.equal(root.shadowRoot.querySelector('.title').textContent, before);
@@ -118,12 +118,12 @@ test('HTML without its shadow root gets a clear mismatch', () => {
   const { document } = parseHTML(`<!doctype html><html><body><div id="app">${html}</div></body></html>`);
   // No declarative shadow DOM step: like HTML inserted with innerHTML.
   const root = document.querySelector('#app > div');
-  assert.throws(() => hydrate(root, Card), /no shadow root \(was the HTML inserted with innerHTML/);
+  assert.throws(() => hydrate(root, Card, {}, { strategy: 'incremental' }), /no shadow root in the server HTML \(was it inserted with innerHTML/);
 });
 
 test('closed shadow roots render on the server but cannot be hydrated', () => {
   const { root } = browserDocument(renderToHTML(Card, { props: { mode: 'closed' } }));
-  assert.throws(() => hydrate(root, Card, { mode: 'closed' }), /closed shadow roots cannot be hydrated, use mode "open"/);
+  assert.throws(() => hydrate(root, Card, { mode: 'closed' }, { strategy: 'incremental' }), /closed shadow roots cannot be hydrated, use mode "open"/);
 });
 
 test('delegatesFocus must match', () => {
@@ -133,7 +133,7 @@ test('delegatesFocus must match', () => {
   hydrate(root, Card, { delegatesFocus: true });
   const other = browserDocument(renderToHTML(Card));
   Object.defineProperty(other.root.shadowRoot, 'delegatesFocus', { value: true });
-  assert.throws(() => hydrate(other.root, Card), /delegatesFocus/);
+  assert.throws(() => hydrate(other.root, Card, {}, { strategy: 'incremental' }), /delegatesFocus/);
 });
 
 test('root API: an element that hydrates its own shadow root (the Web Components pattern)', () => {
@@ -152,7 +152,7 @@ test('root API: an element that hydrates its own shadow root (the Web Components
 
   const { window, root } = browserDocument(html);
   const button = root.shadowRoot.firstChild;
-  hydrateRoot(root, render, { label: 'Go' }, { template: root });
+  assert.equal(hydrateRoot(root, render, { label: 'Go' }, { keepChildren: true }).strategy, 'incremental');
   button.dispatchEvent(new window.Event('click'));
   assert.ok(root.hasAttribute('pressed'));
   assert.equal(root.shadowRoot.firstChild, button);
@@ -204,11 +204,11 @@ test('a custom element\'s own shadow root and own attributes are left to it', ()
 
 test('attributes set by the render must still match on custom elements', () => {
   const { root } = browserDocument(renderToString(Badges, { document: serverWithBadge() }));
-  assert.throws(() => hydrate(root, Badges, { count: 4 }), /count/);
+  assert.throws(() => hydrate(root, Badges, { count: 4 }, { strategy: 'incremental' }), /count/);
 });
 
 test('extra attributes on ordinary elements are still a mismatch', () => {
   const Plain = document => document.createElement('p');
   const { root } = browserDocument('<p role="status"></p>');
-  assert.throws(() => hydrate(root, Plain), HydrationMismatch);
+  assert.throws(() => hydrate(root, Plain, {}, { strategy: 'incremental' }), HydrationMismatch);
 });
