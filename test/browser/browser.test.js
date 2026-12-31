@@ -131,3 +131,131 @@ test('in the browser, a value typed before hydration is kept', async () => {
     await close();
   }
 });
+
+// Attribute writes of the value the server sent are skipped (no mutation record),
+// but still count as written, and later writes are still checked and undone.
+test('in the browser, attribute writes are checked whether or not they match the server', async () => {
+  routes.set('/attributes', () => `<!doctype html><meta charset="utf-8"><body>
+<div id="host"></div>
+<script type="module">
+  import { hydrate } from '/src/index.js';
+  const host = document.getElementById('host');
+  const server = '<p class="a" title="t"><b id="x">hi</b></p>';
+  const component = steps => document => {
+    const p = document.createElement('p');
+    const b = document.createElement('b');
+    b.textContent = 'hi';
+    steps(p, b);
+    p.append(b);
+    return p;
+  };
+  const run = steps => {
+    host.innerHTML = server;
+    const root = host.firstChild;
+    try {
+      const handle = hydrate(root, component(steps), undefined, { strategy: 'incremental' });
+      const result = { ok: handle.root === root, html: host.innerHTML };
+      handle.dispose();
+      return result;
+    } catch (error) { return { error: error.message, html: host.innerHTML }; }
+  };
+  window.cases = {
+    same: () => run((p, b) => { p.className = 'a'; p.setAttribute('title', 't'); b.setAttribute('ID', 'x'); }),
+    sameThenDifferent: () => run((p, b) => { p.className = 'a'; p.setAttribute('title', 't'); b.id = 'x'; p.className = 'z'; }),
+    different: () => run((p, b) => { p.className = 'z'; p.setAttribute('title', 't'); b.id = 'x'; }),
+    sameThenRemoved: () => run((p, b) => { p.className = 'a'; p.setAttribute('title', 't'); b.id = 'x'; p.removeAttribute('title'); }),
+    notWritten: () => run((p, b) => { p.className = 'a'; b.id = 'x'; })
+  };
+  window.ready = true;
+</script>`);
+  const { tab, errors, close } = await open('/attributes');
+  try {
+    const server = '<p class="a" title="t"><b id="x">hi</b></p>';
+    const results = await tab.evaluate(() => Object.fromEntries(Object.entries(window.cases).map(([name, run]) => [name, run()])));
+    assert.deepEqual(results.same, { ok: true, html: server });
+    assert.match(results.sameThenDifferent.error, /class: the server sent "a", the render wrote "z"/);
+    assert.match(results.different.error, /class: the server sent "a", the render wrote "z"/);
+    assert.match(results.sameThenRemoved.error, /title: the server sent "t", the render wrote nothing/);
+    assert.match(results.notWritten.error, /has a title attribute that the render did not set/);
+    // Every failed pass put the server's attributes back.
+    for (const name of ['sameThenDifferent', 'different', 'sameThenRemoved', 'notWritten']) assert.equal(results[name].html, server, name);
+    assert.deepEqual(errors, []);
+  } finally { await close(); }
+});
+
+test('in the browser, a custom element is told about every attribute write during hydration', async () => {
+  routes.set('/custom-attribute', () => `<!doctype html><meta charset="utf-8"><body>
+<div id="host"><x-watch class="a"></x-watch></div>
+<script type="module">
+  import { hydrate } from '/src/index.js';
+  const seen = [];
+  customElements.define('x-watch', class extends HTMLElement {
+    static observedAttributes = ['class'];
+    attributeChangedCallback(name, old, value) { seen.push(name + ':' + old + '>' + value); }
+  });
+  seen.length = 0;  // the upgrade reports the server attribute
+  const root = document.getElementById('host').firstChild;
+  const handle = hydrate(root, document => { const el = document.createElement('x-watch'); el.className = 'a'; return el; }, undefined, { strategy: 'incremental' });
+  window.result = { same: handle.root === root, seen };
+  window.ready = true;
+</script>`);
+  const { tab, errors, close } = await open('/custom-attribute');
+  try {
+    assert.deepEqual(await tab.evaluate(() => window.result), { same: true, seen: ['class:a>a'] });
+    assert.deepEqual(errors, []);
+  } finally { await close(); }
+});
+
+// Writes that skip the browser must not change what hydration accepts, what it
+// reports, or what undo restores (cases found in review).
+test('in the browser, skipped attribute writes keep the order of writes and native argument handling', async () => {
+  routes.set('/attribute-edge-cases', () => `<!doctype html><meta charset="utf-8"><body>
+<div id="host"></div>
+<script type="module">
+  import { hydrate } from '/src/index.js';
+  const host = document.getElementById('host');
+  const cases = {
+    'change, then the same change': ['<p class="a"></p>', el => { el.className = 'z'; el.className = 'z'; }],
+    'change twice, and another mismatch': ['<p class="a" title="t"></p>', el => { el.className = 'z'; el.className = 'z'; el.title = 'wrong'; }],
+    'change, then back to the server value': ['<p class="a"></p>', el => { el.className = 'z'; el.className = 'z'; el.className = 'a'; }],
+    'setAttribute change, then the same change': ['<p title="a"></p>', el => { el.setAttribute('title', 'z'); el.setAttribute('title', 'z'); }],
+    'value converted once': ['<p class="a"></p>', el => { let i = 0; el.className = { toString: () => ++i === 1 ? 'z' : 'a' }; }],
+    'non-ASCII name': ['<p é="x"></p>', el => el.setAttribute('É', 'x')],
+    'missing value': ['<p title="undefined"></p>', el => el.setAttribute('title')],
+    'Symbol value': ['<p class="Symbol(x)"></p>', el => { el.className = Symbol('x'); }]
+  };
+  window.results = {};
+  for (const [name, [html, render]] of Object.entries(cases)) {
+    host.innerHTML = html;
+    const root = host.firstChild;
+    try {
+      hydrate(root, doc => { const el = doc.createElement('p'); render(el); return el; }, undefined, { strategy: 'incremental' }).dispose();
+      window.results[name] = { ok: true, html: root.outerHTML };
+    } catch (error) { window.results[name] = { error: error.message.replace('Hydration mismatch: ', ''), html: root.outerHTML }; }
+  }
+  const seen = [];
+  customElements.define('x-observed-button', class extends HTMLButtonElement {
+    static observedAttributes = ['class'];
+    attributeChangedCallback(name, old, value) { seen.push(old + '>' + value); }
+  }, { extends: 'button' });
+  host.innerHTML = '<button is="x-observed-button" class="a"></button>';
+  seen.length = 0;
+  hydrate(host.firstChild, doc => { const el = doc.createElement('button', { is: 'x-observed-button' }); el.setAttribute('is', 'x-observed-button'); el.className = 'a'; return el; }, undefined, { strategy: 'incremental' }).dispose();
+  window.results['customized built-in'] = { seen };
+  window.ready = true;
+</script>`);
+  const { tab, close } = await open('/attribute-edge-cases');
+  try {
+    const r = await tab.evaluate(() => window.results);
+    const classAZ = '<p> class: the server sent "a", the render wrote "z"';
+    assert.deepEqual(r['change, then the same change'], { error: classAZ, html: '<p class="a"></p>' });
+    assert.deepEqual(r['change twice, and another mismatch'], { error: classAZ, html: '<p class="a" title="t"></p>' });
+    assert.deepEqual(r['change, then back to the server value'], { ok: true, html: '<p class="a"></p>' });
+    assert.deepEqual(r['setAttribute change, then the same change'], { error: '<p> title: the server sent "a", the render wrote "z"', html: '<p title="a"></p>' });
+    assert.deepEqual(r['value converted once'], { error: classAZ, html: '<p class="a"></p>' });
+    assert.deepEqual(r['non-ASCII name'], { error: '<p> has a é attribute that the render did not set', html: '<p é="x"></p>' });
+    assert.match(r['missing value'].error, /setAttribute.*2 arguments required/);
+    assert.match(r['Symbol value'].error, /Cannot convert a Symbol value to a string/);
+    assert.deepEqual(r['customized built-in'], { seen: ['a>a'] });
+  } finally { await close(); }
+});

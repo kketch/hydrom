@@ -13,6 +13,7 @@
 - Shadow DOM: server rendering writes shadow roots as Declarative Shadow DOM (`<template shadowrootmode>`), and hydration compares and takes over open shadow roots along with the light DOM. Closed roots render on the server, and hydrating one reports a clear mismatch.
 - Custom elements that render themselves: the rendered tree is connected to the document while it is serialized, so `connectedCallback` runs as on a page, and their own open shadow roots are written too. Hydration leaves a custom element's own shadow root, and attributes it set on itself, to the element.
 - Integration tests with GitHub's `<relative-time>` custom element in Node and Chromium.
+- Faster incremental hydration (about 20% on a 1000-row list in Chromium): matching nodes and appending them in page order take shortcuts, and in browsers, `className =` and `setAttribute()` with a string the attribute already holds are skipped, so no mutation record is made (a MutationObserver of your own does not see those writes during hydration). Elements with an `attributeChangedCallback` still get every write.
 - Faster server rendering: `createDocument()` builds the empty page with DOM calls instead of parsing it, so LinkeDOM's HTML parser only loads when something parses, and looking for custom elements' shadow roots walks siblings instead of reading `childNodes`, which LinkeDOM builds on every read.
 
 ## 0.1.0 — 2026-12-24
