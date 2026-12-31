@@ -47,14 +47,17 @@ const escapeAttribute = value => String(value).replace(/&/g, '&amp;').replace(/\
 // a component node) is written too, when it is open.
 function ownShadowRoots(root, shadows) {
   const found = new Map(shadows);
+  // Siblings rather than childNodes: some server DOMs build that list on each read.
   const visit = node => {
-    if (node.nodeType === 1 && node.shadowRoot && !found.has(node)) {
-      const shadowRoot = node.shadowRoot;
-      found.set(node, { root: shadowRoot, init: { mode: 'open', delegatesFocus: shadowRoot.delegatesFocus === true, clonable: shadowRoot.clonable === true, serializable: shadowRoot.serializable === true } });
+    if (node.nodeType === 1) {
+      let shadow = found.get(node)?.root;
+      if (!shadow && node.shadowRoot) {
+        shadow = node.shadowRoot;
+        found.set(node, { root: shadow, init: { mode: 'open', delegatesFocus: shadow.delegatesFocus === true, clonable: shadow.clonable === true, serializable: shadow.serializable === true } });
+      }
+      if (shadow) for (let child = shadow.firstChild; child; child = child.nextSibling) visit(child);
     }
-    const shadow = node.nodeType === 1 ? found.get(node)?.root : null;
-    if (shadow) for (const child of shadow.childNodes) visit(child);
-    for (const child of node.childNodes) visit(child);
+    for (let child = node.firstChild; child; child = child.nextSibling) if (child.nodeType === 1 || child.nodeType === 11) visit(child);
   };
   visit(root);
   return found;

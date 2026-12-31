@@ -5,9 +5,19 @@
 import { parseHTML } from 'linkedom';
 import { renderToString } from './core.js';
 
-/** A new, empty HTML document backed by LinkeDOM. */
-export function createDocument(html = '<!doctype html><html><head></head><body></body></html>') {
-  return parseHTML(html).document;
+/**
+ * A new HTML document backed by LinkeDOM: an empty page, or the given HTML parsed.
+ * The empty page is built with DOM calls, so the HTML parser is only loaded when
+ * something parses (innerHTML = …, or passing html here).
+ */
+export function createDocument(html) {
+  if (html !== undefined) return parseHTML(html).document;
+  const { document } = parseHTML('');
+  const root = document.createElement('html');
+  root.append(document.createElement('head'), document.createElement('body'));
+  document.append(root);
+  document.doctype = 'html';
+  return document;
 }
 
 /**
