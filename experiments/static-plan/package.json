@@ -1,0 +1,13 @@
+{
+  "name": "hydrom-static-plan-comparison",
+  "private": true,
+  "type": "module",
+  "scripts": {"bench":"node comparison/run.mjs"},
+  "dependencies": {
+    "@fluxdom/compiler": "0.1.0",
+    "@fluxdom/runtime": "0.1.0",
+    "@sparticuz/chromium": "158.0.1",
+    "linkedom": "0.18.15",
+    "playwright-core": "1.66.1"
+  }
+}
